@@ -348,7 +348,9 @@ impl BetterRuncherApp {
                     ui.heading(&m.title);
                     ui.add_space(4.0);
                     ui.horizontal(|ui| {
-                        if ui.button("Open on Steam Workshop").clicked() {
+                        if !m.steam_id.starts_with("local:")
+                            && ui.button("Open on Steam Workshop").clicked()
+                        {
                             launcher::open_workshop_page(&m.steam_id);
                         }
                         if ui.button("Open Folder").clicked() {
@@ -361,7 +363,7 @@ impl BetterRuncherApp {
                         .num_columns(2)
                         .spacing([12.0, 4.0])
                         .show(ui, |ui| {
-                            ui.label(egui::RichText::new("Workshop ID:").weak());
+                            ui.label(egui::RichText::new("ID:").weak());
                             ui.label(&m.steam_id);
                             ui.end_row();
 
@@ -378,7 +380,9 @@ impl BetterRuncherApp {
                             ui.end_row();
 
                             ui.label(egui::RichText::new("Source:").weak());
-                            let src = if m.pack_path.is_none() {
+                            let src = if m.steam_id.starts_with("local:") {
+                                "Local data/ folder"
+                            } else if m.pack_path.is_none() {
                                 "Unextracted legacy.bin"
                             } else if m.in_game_data {
                                 "Game data/ (legacy)"
@@ -496,8 +500,13 @@ impl BetterRuncherApp {
                                         move_action = Some((idx, -1));
                                     }
 
+                                    let is_local = self.mods[idx].steam_id.starts_with("local:");
                                     let badge = match self.mods[idx].pack_type {
+                                        PackType::Movie if is_local => {
+                                            ("[Local Movie]", egui::Color32::LIGHT_BLUE)
+                                        }
                                         PackType::Movie => ("[Movie]", egui::Color32::LIGHT_BLUE),
+                                        _ if is_local => ("[Local]", egui::Color32::LIGHT_GREEN),
                                         _ if self.mods[idx].pack_path.is_none() => {
                                             ("[Unextracted]", egui::Color32::LIGHT_RED)
                                         }

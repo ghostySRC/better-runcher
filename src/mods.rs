@@ -5,6 +5,21 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 
+pub const VANILLA_PACKS: &[&str] = &[
+    "boot.pack",
+    "data.pack",
+    "data_fots.pack",
+    "local_en.pack",
+    "models.pack",
+    "models2.pack",
+    "movies.pack",
+    "movies2.pack",
+    "movies_fots.pack",
+    "shaders.pack",
+    "sound.pack",
+    "terrain.pack",
+];
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PackType {
     Boot,
@@ -324,6 +339,68 @@ pub fn discover_workshop_mods(paths: &SteamPaths) -> (Vec<WorkshopMod>, Vec<Stri
                         time_updated,
                         description,
                         in_game_data,
+                    },
+                ));
+            }
+        }
+    }
+
+    // Also discover standalone local .pack files in <game_dir>/data/
+    if let Some(data_dir) = &game_data_dir {
+        let claimed: HashSet<String> = discovered
+            .iter()
+            .map(|(_, m)| m.pack_name.to_ascii_lowercase())
+            .collect();
+
+        if let Ok(entries) = fs::read_dir(data_dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let pack_name = entry.file_name().to_string_lossy().to_string();
+                let name_lower = pack_name.to_ascii_lowercase();
+                if !name_lower.ends_with(".pack")
+                    || VANILLA_PACKS.contains(&name_lower.as_str())
+                    || claimed.contains(&name_lower)
+                {
+                    continue;
+                }
+
+                let pack_type = read_pack_type(&p);
+                if pack_type != PackType::Mod && pack_type != PackType::Movie {
+                    continue;
+                }
+
+                let local_id = format!("local:{pack_name}");
+                let saved_entry = saved_map.get(&local_id);
+                let (title, description, enabled, sort_idx) = if let Some((idx, se)) = saved_entry {
+                    (se.title.clone(), se.description.clone(), se.enabled, *idx)
+                } else {
+                    (
+                        pack_name.trim_end_matches(".pack").replace('_', " "),
+                        String::new(),
+                        false,
+                        usize::MAX,
+                    )
+                };
+
+                let file_size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
+                discovered.push((
+                    sort_idx,
+                    WorkshopMod {
+                        steam_id: local_id,
+                        title,
+                        pack_name,
+                        pack_path: Some(p),
+                        workshop_dir: data_dir.clone(),
+                        is_legacy: false,
+                        pack_type,
+                        enabled,
+                        file_size,
+                        time_updated: 0,
+                        description,
+                        in_game_data: true,
                     },
                 ));
             }
