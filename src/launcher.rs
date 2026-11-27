@@ -165,3 +165,64 @@ pub fn open_workshop_page(steam_id: &str) {
     let url = format!("https://steamcommunity.com/sharedfiles/filedetails/?id={steam_id}");
     let _ = Command::new("cmd").args(["/C", "start", "", &url]).spawn();
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn build_user_script_omits_add_working_dir_and_movies() {
+        let mods = vec![
+            WorkshopMod {
+                steam_id: "1".into(),
+                title: "Mod A".into(),
+                pack_name: "mod_a.pack".into(),
+                pack_path: Some(PathBuf::from("mod_a.pack")),
+                workshop_dir: PathBuf::from("ws/1"),
+                is_legacy: false,
+                pack_type: PackType::Mod,
+                enabled: true,
+                file_size: 100,
+                time_updated: 0,
+                description: String::new(),
+                in_game_data: false,
+            },
+            WorkshopMod {
+                steam_id: "2".into(),
+                title: "Movie B".into(),
+                pack_name: "movie_b.pack".into(),
+                pack_path: Some(PathBuf::from("movie_b.pack")),
+                workshop_dir: PathBuf::from("ws/2"),
+                is_legacy: false,
+                pack_type: PackType::Movie,
+                enabled: true,
+                file_size: 100,
+                time_updated: 0,
+                description: String::new(),
+                in_game_data: false,
+            },
+            WorkshopMod {
+                steam_id: "3".into(),
+                title: "Disabled C".into(),
+                pack_name: "disabled_c.pack".into(),
+                pack_path: Some(PathBuf::from("disabled_c.pack")),
+                workshop_dir: PathBuf::from("ws/3"),
+                is_legacy: false,
+                pack_type: PackType::Mod,
+                enabled: false,
+                file_size: 100,
+                time_updated: 0,
+                description: String::new(),
+                in_game_data: false,
+            },
+        ];
+
+        let (script, active, skipped) = build_user_script(&mods);
+        assert_eq!(active, 1);
+        assert_eq!(skipped, 0);
+        assert!(script.contains("mod \"mod_a.pack\";"));
+        assert!(!script.contains("movie_b.pack"));
+        assert!(!script.contains("disabled_c.pack"));
+        assert!(!script.contains("add_working_directory"));
+    }
+}

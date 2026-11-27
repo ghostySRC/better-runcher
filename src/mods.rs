@@ -203,7 +203,9 @@ pub fn discover_workshop_mods(paths: &SteamPaths) -> (Vec<WorkshopMod>, Vec<Stri
                         }
                         let name_lower = f.file_name().to_string_lossy().to_ascii_lowercase();
                         if name_lower.ends_with(".pack") && pack_file.is_none() {
-                            pack_file = Some(p);
+                            if read_pack_type(&p) != PackType::Unknown {
+                                pack_file = Some(p);
+                            }
                         } else if name_lower.ends_with("_legacy.bin") && legacy_file.is_none() {
                             legacy_file = Some(p);
                         }
