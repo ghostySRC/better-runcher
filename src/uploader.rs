@@ -1,25 +1,10 @@
-use crate::mods::{read_pack_type, PackType};
+use crate::mods::{read_pack_type, PackType, VANILLA_PACKS};
 use crate::steam::SHOGUN2_APP_ID;
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-
-const VANILLA_PACKS: &[&str] = &[
-    "boot.pack",
-    "data.pack",
-    "data_fots.pack",
-    "local_en.pack",
-    "models.pack",
-    "models2.pack",
-    "movies.pack",
-    "movies2.pack",
-    "movies_fots.pack",
-    "shaders.pack",
-    "sound.pack",
-    "terrain.pack",
-];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum UploadVisibility {
