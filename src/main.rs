@@ -3,18 +3,39 @@
 mod launcher;
 mod mods;
 mod steam;
+mod uploader;
 
 use eframe::egui;
 use mods::{apply_remote_metadata, discover_workshop_mods, save_state, PackType, WorkshopMod};
+use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use steam::{discover_steam_paths, fetch_workshop_details, RemoteWorkshopMeta, SteamPaths};
+use uploader::{
+    download_steamcmd, find_steamcmd, list_local_mod_packs, load_upload_config, pick_file_dialog,
+    run_steamcmd_upload, save_upload_config, stage_and_build_vdf, UploadConfig, UploadPreset,
+    UploadVisibility,
+};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveTab {
+    Mods,
+    Upload,
+}
+
+enum UploadWorkerMsg {
+    SteamCmdDownloaded(Result<PathBuf, String>),
+    UploadFinished {
+        preset_id: String,
+        result: Result<(bool, String), String>,
+    },
+}
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1120.0, 720.0])
-        .with_min_inner_size([820.0, 520.0])
-        .with_title("Better Runcher — Total War: Shogun 2");
+        .with_inner_size([1140.0, 740.0])
+        .with_min_inner_size([840.0, 540.0])
+        .with_title("Better Runcher v0.2.0 — Total War: Shogun 2");
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -33,6 +54,7 @@ fn main() -> eframe::Result<()> {
 }
 
 struct BetterRuncherApp {
+    active_tab: ActiveTab,
     steam_paths: SteamPaths,
     mods: Vec<WorkshopMod>,
     selected_id: Option<String>,
@@ -42,6 +64,14 @@ struct BetterRuncherApp {
     show_script_preview: bool,
     meta_rx: Option<Receiver<Result<Vec<RemoteWorkshopMeta>, String>>>,
     dirty: bool,
+
+    // Uploader state
+    upload_cfg: UploadConfig,
+    selected_preset_idx: usize,
+    local_packs: Vec<PathBuf>,
+    steamcmd_path: Option<PathBuf>,
+    upload_busy: bool,
+    upload_rx: Option<Receiver<UploadWorkerMsg>>,
 }
 
 impl BetterRuncherApp {
@@ -59,7 +89,15 @@ impl BetterRuncherApp {
             elapsed_ms
         );
 
+        let mut upload_cfg = load_upload_config();
+        if upload_cfg.presets.is_empty() {
+            upload_cfg.presets.push(UploadPreset::default());
+        }
+        let local_packs = list_local_mod_packs(steam_paths.game_dir.as_deref());
+        let steamcmd_path = find_steamcmd();
+
         let mut app = Self {
+            active_tab: ActiveTab::Mods,
             steam_paths,
             mods,
             selected_id,
@@ -69,6 +107,12 @@ impl BetterRuncherApp {
             show_script_preview: false,
             meta_rx: None,
             dirty: false,
+            upload_cfg,
+            selected_preset_idx: 0,
+            local_packs,
+            steamcmd_path,
+            upload_busy: false,
+            upload_rx: None,
         };
 
         app.spawn_metadata_fetch(missing_ids, cc.egui_ctx.clone());
@@ -93,6 +137,8 @@ impl BetterRuncherApp {
         self.steam_paths = discover_steam_paths();
         let (mods, missing_ids) = discover_workshop_mods(&self.steam_paths);
         self.mods = mods;
+        self.local_packs = list_local_mod_packs(self.steam_paths.game_dir.as_deref());
+        self.steamcmd_path = find_steamcmd();
         if self
             .selected_id
             .as_ref()
@@ -108,22 +154,63 @@ impl BetterRuncherApp {
         self.spawn_metadata_fetch(missing_ids, ctx.clone());
     }
 
-    fn poll_metadata(&mut self) {
-        let Some(rx) = &self.meta_rx else {
-            return;
-        };
-        if let Ok(result) = rx.try_recv() {
-            self.meta_rx = None;
-            match result {
-                Ok(updates) if !updates.is_empty() => {
-                    apply_remote_metadata(&mut self.mods, &updates);
-                    let _ = save_state(&self.mods);
-                    self.status_msg =
-                        format!("Synced Steam Workshop details for {} mods", updates.len());
+    fn poll_background(&mut self) {
+        if let Some(rx) = &self.meta_rx {
+            if let Ok(result) = rx.try_recv() {
+                self.meta_rx = None;
+                match result {
+                    Ok(updates) if !updates.is_empty() => {
+                        apply_remote_metadata(&mut self.mods, &updates);
+                        let _ = save_state(&self.mods);
+                        self.status_msg =
+                            format!("Synced Steam Workshop details for {} mods", updates.len());
+                    }
+                    Ok(_) => {}
+                    Err(err) => {
+                        self.status_msg = format!("Workshop sync warning: {err}");
+                    }
                 }
-                Ok(_) => {}
-                Err(err) => {
-                    self.status_msg = format!("Workshop sync warning: {err}");
+            }
+        }
+
+        if let Some(rx) = &self.upload_rx {
+            if let Ok(msg) = rx.try_recv() {
+                self.upload_rx = None;
+                self.upload_busy = false;
+                match msg {
+                    UploadWorkerMsg::SteamCmdDownloaded(Ok(exe)) => {
+                        self.steamcmd_path = Some(exe);
+                        self.status_msg = "SteamCMD downloaded and ready.".to_string();
+                    }
+                    UploadWorkerMsg::SteamCmdDownloaded(Err(e)) => {
+                        self.status_msg = format!("SteamCMD download error: {e}");
+                    }
+                    UploadWorkerMsg::UploadFinished { preset_id, result } => match result {
+                        Ok((ok, new_id)) => {
+                            if !new_id.is_empty() {
+                                if let Some(p) = self
+                                    .upload_cfg
+                                    .presets
+                                    .iter_mut()
+                                    .find(|p| p.id == preset_id)
+                                {
+                                    p.published_file_id = new_id.clone();
+                                    let _ = save_upload_config(&self.upload_cfg);
+                                }
+                                self.status_msg =
+                                    format!("Workshop upload complete! Published ID: {new_id}");
+                            } else if ok {
+                                self.status_msg = "Workshop upload finished.".to_string();
+                            } else {
+                                self.status_msg =
+                                    "SteamCMD exited with an error. Check the console output."
+                                        .to_string();
+                            }
+                        }
+                        Err(e) => {
+                            self.status_msg = format!("Upload failed: {e}");
+                        }
+                    },
                 }
             }
         }
@@ -172,110 +259,68 @@ impl BetterRuncherApp {
     fn enabled_count(&self) -> usize {
         self.mods.iter().filter(|m| m.enabled).count()
     }
-}
 
-impl eframe::App for BetterRuncherApp {
-    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_metadata();
-
-        // Top action bar
-        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                let launch_btn = egui::Button::new(
-                    egui::RichText::new("  ▶ Launch Shogun 2  ")
-                        .strong()
-                        .color(egui::Color32::WHITE),
-                )
-                .fill(egui::Color32::from_rgb(38, 128, 68));
-                if ui.add(launch_btn).clicked() {
-                    self.launch_game();
-                }
-
-                let save_label = if self.dirty { "Save *" } else { "Save" };
-                if ui.button(save_label).clicked() {
-                    self.save_all();
-                }
-
-                if ui.button("↻ Refresh").clicked() {
-                    self.refresh(ctx);
-                }
-
-                ui.separator();
-
-                if ui.button("Scripts Folder").clicked() {
-                    if let Some(dir) = launcher::user_script_path().parent() {
-                        launcher::open_in_explorer(dir);
-                    }
-                }
-                if let Some(ws) = &self.steam_paths.workshop_content_dir {
-                    if ui.button("Workshop Folder").clicked() {
-                        launcher::open_in_explorer(ws);
-                    }
-                }
-                if let Some(game) = &self.steam_paths.game_dir {
-                    if ui.button("Game Data").clicked() {
-                        launcher::open_in_explorer(&game.join("data"));
-                    }
-                }
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.checkbox(&mut self.show_script_preview, "Script Preview");
-                    ui.separator();
-                    ui.label(
-                        egui::RichText::new(format!(
-                            "{} / {} enabled",
-                            self.enabled_count(),
-                            self.mods.len()
-                        ))
-                        .strong(),
-                    );
-                });
-            });
-
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                ui.label("Search:");
-                ui.add(
-                    egui::TextEdit::singleline(&mut self.search)
-                        .hint_text("Filter by name, .pack, or Workshop ID...")
-                        .desired_width(280.0),
-                );
-                if !self.search.is_empty() && ui.button("✕").clicked() {
-                    self.search.clear();
-                }
-
-                ui.checkbox(&mut self.enabled_only, "Enabled only");
-                ui.separator();
-
-                if ui.button("Enable All").clicked() {
-                    for m in &mut self.mods {
-                        m.enabled = true;
-                    }
-                    self.dirty = true;
-                }
-                if ui.button("Disable All").clicked() {
-                    for m in &mut self.mods {
-                        m.enabled = false;
-                    }
-                    self.dirty = true;
-                }
-            });
-            ui.add_space(4.0);
+    fn start_steamcmd_download(&mut self, ctx: &egui::Context) {
+        if self.upload_busy {
+            return;
+        }
+        self.upload_busy = true;
+        self.status_msg = "Downloading SteamCMD...".to_string();
+        let (tx, rx) = mpsc::channel();
+        self.upload_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = download_steamcmd();
+            let _ = tx.send(UploadWorkerMsg::SteamCmdDownloaded(res));
+            ctx.request_repaint();
         });
+    }
 
-        // Bottom status bar
-        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
-            ui.horizontal(|ui| {
-                ui.label(&self.status_msg);
-                if self.meta_rx.is_some() {
-                    ui.spinner();
-                    ui.label("Syncing Workshop metadata...");
-                }
+    fn start_workshop_upload(&mut self, ctx: &egui::Context) {
+        if self.upload_busy {
+            return;
+        }
+        let Some(steamcmd) = self.steamcmd_path.clone() else {
+            self.status_msg = "SteamCMD not found. Click Download SteamCMD first.".to_string();
+            return;
+        };
+        let Some(preset) = self
+            .upload_cfg
+            .presets
+            .get(self.selected_preset_idx)
+            .cloned()
+        else {
+            return;
+        };
+        let _ = save_upload_config(&self.upload_cfg);
+
+        let (vdf_path, _) = match stage_and_build_vdf(&preset) {
+            Ok(v) => v,
+            Err(e) => {
+                self.status_msg = format!("Upload validation error: {e}");
+                return;
+            }
+        };
+
+        let username = self.upload_cfg.steam_username.clone();
+        let preset_id = preset.id.clone();
+        self.upload_busy = true;
+        self.status_msg =
+            "Running SteamCMD upload (check console for login / Steam Guard)...".to_string();
+        let (tx, rx) = mpsc::channel();
+        self.upload_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = run_steamcmd_upload(&steamcmd, &username, &vdf_path);
+            let _ = tx.send(UploadWorkerMsg::UploadFinished {
+                preset_id,
+                result: res,
             });
+            ctx.request_repaint();
         });
+    }
 
-        // Right details / script preview panel
+    fn render_mods_ui(&mut self, ctx: &egui::Context) {
         egui::SidePanel::right("details_panel")
             .default_width(360.0)
             .min_width(260.0)
@@ -365,7 +410,6 @@ impl eframe::App for BetterRuncherApp {
                 }
             });
 
-        // Main mod list
         egui::CentralPanel::default().show(ctx, |ui| {
             if self.mods.is_empty() {
                 ui.centered_and_justified(|ui| {
@@ -380,7 +424,6 @@ impl eframe::App for BetterRuncherApp {
             let mut move_action: Option<(usize, isize)> = None;
             let mut enabled_order = 0usize;
 
-            // Precompute enabled load-order numbers
             let order_nums: Vec<Option<usize>> = self
                 .mods
                 .iter()
@@ -463,9 +506,7 @@ impl eframe::App for BetterRuncherApp {
                                         }
                                         _ => ("[Mod]", egui::Color32::GRAY),
                                     };
-                                    ui.label(
-                                        egui::RichText::new(badge.0).small().color(badge.1),
-                                    );
+                                    ui.label(egui::RichText::new(badge.0).small().color(badge.1));
                                     ui.label(
                                         egui::RichText::new(&self.mods[idx].pack_name)
                                             .small()
@@ -481,6 +522,448 @@ impl eframe::App for BetterRuncherApp {
                 self.move_mod(idx, delta);
             }
         });
+    }
+
+    fn render_upload_ui(&mut self, ctx: &egui::Context) {
+        if self.selected_preset_idx >= self.upload_cfg.presets.len() {
+            self.selected_preset_idx = 0;
+        }
+
+        egui::SidePanel::left("upload_presets_panel")
+            .default_width(270.0)
+            .min_width(220.0)
+            .show(ctx, |ui| {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.heading("Mod Projects");
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if ui.button("+ New").clicked() {
+                            self.upload_cfg.presets.push(UploadPreset::default());
+                            self.selected_preset_idx = self.upload_cfg.presets.len() - 1;
+                            let _ = save_upload_config(&self.upload_cfg);
+                        }
+                    });
+                });
+                ui.separator();
+
+                let mut delete_idx = None;
+                egui::ScrollArea::vertical()
+                    .id_salt("presets_scroll")
+                    .max_height(240.0)
+                    .show(ui, |ui| {
+                        for (i, p) in self.upload_cfg.presets.iter().enumerate() {
+                            let label = if p.title.trim().is_empty() {
+                                "Untitled Mod".to_string()
+                            } else {
+                                p.title.clone()
+                            };
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .selectable_label(i == self.selected_preset_idx, label)
+                                    .clicked()
+                                {
+                                    self.selected_preset_idx = i;
+                                }
+                                if self.upload_cfg.presets.len() > 1 {
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            if ui.small_button("✕").clicked() {
+                                                delete_idx = Some(i);
+                                            }
+                                        },
+                                    );
+                                }
+                            });
+                        }
+                    });
+                if let Some(idx) = delete_idx {
+                    self.upload_cfg.presets.remove(idx);
+                    if self.selected_preset_idx >= self.upload_cfg.presets.len() {
+                        self.selected_preset_idx = self.upload_cfg.presets.len().saturating_sub(1);
+                    }
+                    let _ = save_upload_config(&self.upload_cfg);
+                }
+
+                ui.separator();
+                ui.label(egui::RichText::new("Quick-Pick from data/").strong());
+                ui.label(
+                    egui::RichText::new("Click a local .pack to load it into this project.")
+                        .small()
+                        .weak(),
+                );
+                egui::ScrollArea::vertical()
+                    .id_salt("local_packs_scroll")
+                    .show(ui, |ui| {
+                        if self.local_packs.is_empty() {
+                            ui.label(egui::RichText::new("No custom .pack files in data/").weak());
+                        } else {
+                            for p in &self.local_packs {
+                                let fname = p
+                                    .file_name()
+                                    .map(|n| n.to_string_lossy().to_string())
+                                    .unwrap_or_default();
+                                if ui.button(&fname).clicked() {
+                                    if let Some(preset) =
+                                        self.upload_cfg.presets.get_mut(self.selected_preset_idx)
+                                    {
+                                        preset.pack_path = p.to_string_lossy().to_string();
+                                        if preset.title.trim().is_empty() {
+                                            preset.title =
+                                                fname.trim_end_matches(".pack").replace('_', " ");
+                                        }
+                                        let _ = save_upload_config(&self.upload_cfg);
+                                    }
+                                }
+                            }
+                        }
+                    });
+            });
+
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.heading("Upload / Update Shogun 2 Workshop Mod");
+            ui.separator();
+
+            // SteamCMD status & account bar
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("SteamCMD:").strong());
+                if let Some(exe) = &self.steamcmd_path {
+                    ui.label(
+                        egui::RichText::new(format!("Ready ({})", exe.display()))
+                            .color(egui::Color32::LIGHT_GREEN),
+                    );
+                } else {
+                    ui.label(egui::RichText::new("Not installed").color(egui::Color32::LIGHT_RED));
+                    if ui
+                        .add_enabled(!self.upload_busy, egui::Button::new("Download SteamCMD"))
+                        .clicked()
+                    {
+                        self.start_steamcmd_download(ctx);
+                    }
+                }
+            });
+
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.label("Steam Username:");
+                if ui
+                    .add(
+                        egui::TextEdit::singleline(&mut self.upload_cfg.steam_username)
+                            .hint_text("Your Steam account name (token cached after 1st login)")
+                            .desired_width(240.0),
+                    )
+                    .changed()
+                {
+                    let _ = save_upload_config(&self.upload_cfg);
+                }
+            });
+
+            ui.separator();
+
+            let mut changed = false;
+            let mut open_ws_id: Option<String> = None;
+
+            if let Some(preset) = self.upload_cfg.presets.get_mut(self.selected_preset_idx) {
+                egui::Grid::new("upload_form_grid")
+                    .num_columns(2)
+                    .spacing([12.0, 8.0])
+                    .show(ui, |ui| {
+                        ui.label("Mod .pack File:");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut preset.pack_path)
+                                        .hint_text(r"Path to your .pack file...")
+                                        .desired_width(420.0),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui.button("Browse...").clicked() {
+                                if let Some(p) = pick_file_dialog(
+                                    "Total War Pack (*.pack)|*.pack",
+                                    "Select Mod .pack File",
+                                ) {
+                                    preset.pack_path = p.to_string_lossy().to_string();
+                                    if preset.title.trim().is_empty() {
+                                        if let Some(stem) = p.file_stem() {
+                                            preset.title = stem.to_string_lossy().replace('_', " ");
+                                        }
+                                    }
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Preview Image:");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut preset.preview_path)
+                                        .hint_text("Optional (.jpg / .png, under 1 MB recommended)")
+                                        .desired_width(420.0),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            if ui.button("Browse...").clicked() {
+                                if let Some(p) = pick_file_dialog(
+                                    "Images (*.jpg;*.jpeg;*.png)|*.jpg;*.jpeg;*.png",
+                                    "Select Workshop Preview Image",
+                                ) {
+                                    preset.preview_path = p.to_string_lossy().to_string();
+                                    changed = true;
+                                }
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Workshop ID:");
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut preset.published_file_id)
+                                        .hint_text("0 = Create New")
+                                        .desired_width(160.0),
+                                )
+                                .changed()
+                            {
+                                changed = true;
+                            }
+                            ui.label(
+                                egui::RichText::new("(0 = new mod, or existing ID to update)")
+                                    .small()
+                                    .weak(),
+                            );
+                            let id_trim = preset.published_file_id.trim();
+                            if !id_trim.is_empty()
+                                && id_trim != "0"
+                                && ui.button("Open on Workshop").clicked()
+                            {
+                                open_ws_id = Some(id_trim.to_string());
+                            }
+                        });
+                        ui.end_row();
+
+                        ui.label("Title:");
+                        if ui
+                            .add(egui::TextEdit::singleline(&mut preset.title).desired_width(420.0))
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+
+                        ui.label("Visibility:");
+                        egui::ComboBox::from_id_salt("visibility_combo")
+                            .selected_text(preset.visibility.label())
+                            .show_ui(ui, |ui| {
+                                for v in [
+                                    UploadVisibility::Public,
+                                    UploadVisibility::FriendsOnly,
+                                    UploadVisibility::Private,
+                                    UploadVisibility::Unlisted,
+                                ] {
+                                    if ui
+                                        .selectable_value(&mut preset.visibility, v, v.label())
+                                        .changed()
+                                    {
+                                        changed = true;
+                                    }
+                                }
+                            });
+                        ui.end_row();
+
+                        ui.label("Change Note:");
+                        if ui
+                            .add(
+                                egui::TextEdit::singleline(&mut preset.change_note)
+                                    .desired_width(420.0),
+                            )
+                            .changed()
+                        {
+                            changed = true;
+                        }
+                        ui.end_row();
+                    });
+
+                ui.add_space(6.0);
+                ui.label("Description:");
+                if ui
+                    .add(
+                        egui::TextEdit::multiline(&mut preset.description)
+                            .desired_rows(6)
+                            .desired_width(540.0),
+                    )
+                    .changed()
+                {
+                    changed = true;
+                }
+            }
+
+            if let Some(id) = open_ws_id {
+                launcher::open_workshop_page(&id);
+            }
+            if changed {
+                let _ = save_upload_config(&self.upload_cfg);
+            }
+
+            ui.add_space(10.0);
+            ui.horizontal(|ui| {
+                let is_update = self
+                    .upload_cfg
+                    .presets
+                    .get(self.selected_preset_idx)
+                    .is_some_and(|p| {
+                        let t = p.published_file_id.trim();
+                        !t.is_empty() && t != "0"
+                    });
+                let btn_label = if is_update {
+                    "  ⬆ Update Mod on Steam Workshop  "
+                } else {
+                    "  ⬆ Publish New Mod to Steam Workshop  "
+                };
+                let upload_btn = egui::Button::new(
+                    egui::RichText::new(btn_label)
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(44, 108, 176));
+
+                if ui.add_enabled(!self.upload_busy, upload_btn).clicked() {
+                    self.start_workshop_upload(ctx);
+                }
+                if ui.button("Save Preset").clicked() {
+                    let _ = save_upload_config(&self.upload_cfg);
+                    self.status_msg = "Upload preset saved.".to_string();
+                }
+            });
+        });
+    }
+}
+
+impl eframe::App for BetterRuncherApp {
+    fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
+        self.poll_background();
+
+        egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                let launch_btn = egui::Button::new(
+                    egui::RichText::new("  ▶ Launch Shogun 2  ")
+                        .strong()
+                        .color(egui::Color32::WHITE),
+                )
+                .fill(egui::Color32::from_rgb(38, 128, 68));
+                if ui.add(launch_btn).clicked() {
+                    self.launch_game();
+                }
+
+                ui.separator();
+
+                if ui
+                    .selectable_label(self.active_tab == ActiveTab::Mods, "Mod Manager")
+                    .clicked()
+                {
+                    self.active_tab = ActiveTab::Mods;
+                }
+                if ui
+                    .selectable_label(self.active_tab == ActiveTab::Upload, "Upload to Workshop")
+                    .clicked()
+                {
+                    self.active_tab = ActiveTab::Upload;
+                }
+
+                ui.separator();
+
+                let save_label = if self.dirty { "Save *" } else { "Save" };
+                if ui.button(save_label).clicked() {
+                    self.save_all();
+                }
+
+                if ui.button("↻ Refresh").clicked() {
+                    self.refresh(ctx);
+                }
+
+                if ui.button("Scripts Folder").clicked() {
+                    if let Some(dir) = launcher::user_script_path().parent() {
+                        launcher::open_in_explorer(dir);
+                    }
+                }
+                if let Some(game) = &self.steam_paths.game_dir {
+                    if ui.button("Game Data").clicked() {
+                        launcher::open_in_explorer(&game.join("data"));
+                    }
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if self.active_tab == ActiveTab::Mods {
+                        ui.checkbox(&mut self.show_script_preview, "Script Preview");
+                        ui.separator();
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "{} / {} enabled",
+                                self.enabled_count(),
+                                self.mods.len()
+                            ))
+                            .strong(),
+                        );
+                    } else {
+                        ui.label(egui::RichText::new("v0.2.0").weak());
+                    }
+                });
+            });
+
+            if self.active_tab == ActiveTab::Mods {
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Search:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.search)
+                            .hint_text("Filter by name, .pack, or Workshop ID...")
+                            .desired_width(280.0),
+                    );
+                    if !self.search.is_empty() && ui.button("✕").clicked() {
+                        self.search.clear();
+                    }
+
+                    ui.checkbox(&mut self.enabled_only, "Enabled only");
+                    ui.separator();
+
+                    if ui.button("Enable All").clicked() {
+                        for m in &mut self.mods {
+                            m.enabled = true;
+                        }
+                        self.dirty = true;
+                    }
+                    if ui.button("Disable All").clicked() {
+                        for m in &mut self.mods {
+                            m.enabled = false;
+                        }
+                        self.dirty = true;
+                    }
+                });
+            }
+            ui.add_space(4.0);
+        });
+
+        egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
+            ui.horizontal(|ui| {
+                ui.label(&self.status_msg);
+                if self.meta_rx.is_some() || self.upload_busy {
+                    ui.spinner();
+                }
+            });
+        });
+
+        match self.active_tab {
+            ActiveTab::Mods => self.render_mods_ui(ctx),
+            ActiveTab::Upload => self.render_upload_ui(ctx),
+        }
     }
 }
 
