@@ -121,6 +121,16 @@ fn sync_workshop_packs_to_data(mods: &[WorkshopMod], game_dir: &Path) -> Result<
     Ok(())
 }
 
+pub fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(2 + text.len() * 2);
+    bytes.push(0xFF);
+    bytes.push(0xFE);
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
 pub fn write_user_script(
     mods: &[WorkshopMod],
     game_dir: Option<&Path>,
@@ -135,7 +145,8 @@ pub fn write_user_script(
             .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
     }
     let (content, active_count, skipped_legacy) = build_user_script(mods);
-    fs::write(&path, content).map_err(|e| format!("Failed to write user.script.txt: {e}"))?;
+    let encoded = encode_utf16le_with_bom(&content);
+    fs::write(&path, encoded).map_err(|e| format!("Failed to write user.script.txt: {e}"))?;
     Ok((path, active_count, skipped_legacy))
 }
 
@@ -224,5 +235,11 @@ mod tests {
         assert!(!script.contains("movie_b.pack"));
         assert!(!script.contains("disabled_c.pack"));
         assert!(!script.contains("add_working_directory"));
+    }
+
+    #[test]
+    fn utf16le_bom_encoding_matches_shogun2_format() {
+        let bytes = encode_utf16le_with_bom("mod \"a.pack\";\r\n");
+        assert_eq!(&bytes[0..6], &[0xFF, 0xFE, b'm', 0x00, b'o', 0x00]);
     }
 }
