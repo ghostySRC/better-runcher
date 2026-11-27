@@ -1,0 +1,39 @@
+# Better Runcher
+
+A fast, lightweight mod launcher built in Rust specifically for **Total War: SHOGUN 2** using your Steam Workshop subscriptions.
+
+Built as a focused alternative to heavier multi-game launchers: starts in milliseconds, reads only `.pack` headers instead of parsing entire archives, and launches `shogun2.exe` directly so it bypasses CA's 2023 mod menu (which breaks custom maps and certain Workshop mods).
+
+## Features
+
+- **Shogun 2 Only, Workshop First** — Automatically locates your Steam library, `appworkshop_34330.acf`, and `workshop\content\34330\` via the Windows Registry.
+- **Instant Startup** — Reads only the 8-byte `PFH` header per `.pack` file to classify `Mod` vs `Movie` packs, and syncs missing Workshop titles/descriptions in the background via the Steam Web API.
+- **Direct Game Launch** — Writes `%APPDATA%\The Creative Assembly\Shogun2\scripts\user.script.txt` (using `add_working_directory` and `mod` entries) and launches `shogun2.exe` directly with `SteamAppId=34330`.
+- **Load Order & Filtering** — Search by name, `.pack` filename, or Workshop ID; toggle mods; reorder load order with `▲`/`▼`; inspect mod metadata and live `user.script.txt` output.
+- **Zero-Friction Migration** — On first run, seeds your existing mod names, enabled state, load order, and legacy `.bin` mappings from Runcher's Shogun 2 config if present.
+
+## Building from Source
+
+Requires [Rust](https://rustup.rs/) (2021 edition) on Windows.
+
+```powershell
+git clone https://github.com/ghostySRC/better-runcher.git
+cd better-runcher
+cargo build --release
+```
+
+The compiled binary will be at `target\release\better-runcher.exe`.
+
+## Credits
+
+Created by **ghostySRC**.
+
+If you find this useful and want to support my work:
+
+[![ko-fi](https://ko-fi.com/img/githubbutton_sm.svg)](https://ko-fi.com/ghostyy69)
+
+- **Ko-fi:** [https://ko-fi.com/ghostyy69](https://ko-fi.com/ghostyy69)
+
+## License
+
+[MIT](LICENSE)

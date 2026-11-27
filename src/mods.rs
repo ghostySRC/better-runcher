@@ -1,0 +1,463 @@
+use crate::steam::{parse_workshop_acf, RemoteWorkshopMeta, SteamPaths};
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PackType {
+    Boot,
+    Release,
+    Patch,
+    Mod,
+    Movie,
+    Unknown,
+}
+
+impl PackType {
+    pub fn label(self) -> &'static str {
+        match self {
+            PackType::Boot => "Boot",
+            PackType::Release => "Release",
+            PackType::Patch => "Patch",
+            PackType::Mod => "Mod",
+            PackType::Movie => "Movie",
+            PackType::Unknown => "Legacy/Unknown",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkshopMod {
+    pub steam_id: String,
+    pub title: String,
+    pub pack_name: String,
+    pub pack_path: Option<PathBuf>,
+    pub workshop_dir: PathBuf,
+    pub is_legacy: bool,
+    pub pack_type: PackType,
+    pub enabled: bool,
+    pub file_size: u64,
+    pub time_updated: u64,
+    pub description: String,
+    pub in_game_data: bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct SavedState {
+    pub mods: Vec<SavedModEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SavedModEntry {
+    pub steam_id: String,
+    pub enabled: bool,
+    pub title: String,
+    pub description: String,
+    pub pack_name: String,
+    pub pack_path: Option<PathBuf>,
+    pub file_size: u64,
+    pub time_updated: u64,
+}
+
+#[derive(Deserialize)]
+struct RuncherGameConfig {
+    mods: Option<HashMap<String, RuncherModEntry>>,
+}
+
+#[derive(Deserialize)]
+struct RuncherModEntry {
+    name: Option<String>,
+    steam_id: Option<String>,
+    enabled: Option<bool>,
+    pack_type: Option<String>,
+    paths: Option<Vec<String>>,
+    file_size: Option<u64>,
+    description: Option<String>,
+    time_updated: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct RuncherLastLoadOrder {
+    mods: Option<Vec<String>>,
+}
+
+pub fn app_state_path() -> PathBuf {
+    let base = std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
+    base.join("BetterRuncher").join("state.json")
+}
+
+pub fn load_saved_state() -> Option<SavedState> {
+    let path = app_state_path();
+    let content = fs::read_to_string(path).ok()?;
+    serde_json::from_str(&content).ok()
+}
+
+pub fn save_state(mods: &[WorkshopMod]) -> Result<(), String> {
+    let path = app_state_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    }
+    let state = SavedState {
+        mods: mods
+            .iter()
+            .map(|m| SavedModEntry {
+                steam_id: m.steam_id.clone(),
+                enabled: m.enabled,
+                title: m.title.clone(),
+                description: m.description.clone(),
+                pack_name: m.pack_name.clone(),
+                pack_path: m.pack_path.clone(),
+                file_size: m.file_size,
+                time_updated: m.time_updated,
+            })
+            .collect(),
+    };
+    let json = serde_json::to_string_pretty(&state).map_err(|e| format!("Serialize error: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed to write state: {e}"))
+}
+
+/// Fast 12-byte PFH header check for Total War .pack files.
+pub fn read_pack_type(path: &Path) -> PackType {
+    let Ok(mut file) = File::open(path) else {
+        return PackType::Unknown;
+    };
+    let mut header = [0u8; 8];
+    if file.read_exact(&mut header).is_err() {
+        return PackType::Unknown;
+    }
+    if &header[0..3] != b"PFH" {
+        return PackType::Unknown;
+    }
+    let flags = u32::from_le_bytes([header[4], header[5], header[6], header[7]]);
+    match flags & 0x0F {
+        0 => PackType::Boot,
+        1 => PackType::Release,
+        2 => PackType::Patch,
+        3 => PackType::Mod,
+        4 => PackType::Movie,
+        _ => PackType::Unknown,
+    }
+}
+
+/// Discover all subscribed Steam Workshop mods for Shogun 2, enriched with local cache or Runcher's existing metadata.
+pub fn discover_workshop_mods(paths: &SteamPaths) -> (Vec<WorkshopMod>, Vec<String>) {
+    let acf_items = paths
+        .workshop_acf_path
+        .as_deref()
+        .map(parse_workshop_acf)
+        .unwrap_or_default();
+
+    let saved = load_saved_state();
+    let runcher_seed = if saved.is_none() {
+        load_runcher_seed()
+    } else {
+        HashMap::new()
+    };
+    let runcher_order = if saved.is_none() {
+        load_runcher_order()
+    } else {
+        Vec::new()
+    };
+
+    let saved_map: HashMap<String, (usize, SavedModEntry)> = saved
+        .map(|s| {
+            s.mods
+                .into_iter()
+                .enumerate()
+                .map(|(idx, e)| (e.steam_id.clone(), (idx, e)))
+                .collect()
+        })
+        .unwrap_or_default();
+
+    let game_data_dir = paths.game_dir.as_ref().map(|g| g.join("data"));
+
+    let mut discovered: Vec<(usize, WorkshopMod)> = Vec::new();
+    let mut seen_ids = HashSet::new();
+    let mut missing_meta_ids = Vec::new();
+
+    if let Some(ws_root) = &paths.workshop_content_dir {
+        if let Ok(entries) = fs::read_dir(ws_root) {
+            for entry in entries.flatten() {
+                let ws_dir = entry.path();
+                if !ws_dir.is_dir() {
+                    continue;
+                }
+                let steam_id = entry.file_name().to_string_lossy().to_string();
+                if !steam_id.chars().all(|c| c.is_ascii_digit()) {
+                    continue;
+                }
+                seen_ids.insert(steam_id.clone());
+
+                let mut pack_file: Option<PathBuf> = None;
+                let mut legacy_file: Option<PathBuf> = None;
+
+                if let Ok(files) = fs::read_dir(&ws_dir) {
+                    for f in files.flatten() {
+                        let p = f.path();
+                        if !p.is_file() {
+                            continue;
+                        }
+                        let name_lower = f.file_name().to_string_lossy().to_ascii_lowercase();
+                        if name_lower.ends_with(".pack") && pack_file.is_none() {
+                            pack_file = Some(p);
+                        } else if name_lower.ends_with("_legacy.bin") && legacy_file.is_none() {
+                            legacy_file = Some(p);
+                        }
+                    }
+                }
+
+                // Skip completely empty workshop folders unless they are in ACF
+                if pack_file.is_none()
+                    && legacy_file.is_none()
+                    && !acf_items.contains_key(&steam_id)
+                {
+                    continue;
+                }
+
+                let acf = acf_items.get(&steam_id);
+                let saved_entry = saved_map.get(&steam_id);
+                let seed_entry = runcher_seed.get(&steam_id);
+
+                let is_legacy = pack_file.is_none() && legacy_file.is_some();
+                let mut resolved_pack_path = pack_file.clone();
+                let mut in_game_data = false;
+
+                // For legacy mods, check if Runcher or saved state knows the extracted data/*.pack path
+                if resolved_pack_path.is_none() {
+                    if let Some((_, se)) = saved_entry {
+                        if let Some(p) = &se.pack_path {
+                            if p.is_file() {
+                                resolved_pack_path = Some(p.clone());
+                                in_game_data = is_in_data_dir(p, game_data_dir.as_deref());
+                            }
+                        }
+                    } else if let Some(seed) = seed_entry {
+                        if let Some(p) = &seed.data_pack_path {
+                            if p.is_file() {
+                                resolved_pack_path = Some(p.clone());
+                                in_game_data = true;
+                            }
+                        }
+                    }
+                }
+
+                let pack_name = resolved_pack_path
+                    .as_ref()
+                    .and_then(|p| p.file_name())
+                    .map(|n| n.to_string_lossy().to_string())
+                    .or_else(|| {
+                        legacy_file
+                            .as_ref()
+                            .and_then(|p| p.file_name())
+                            .map(|n| n.to_string_lossy().to_string())
+                    })
+                    .unwrap_or_else(|| format!("{steam_id}.pack"));
+
+                let pack_type = resolved_pack_path
+                    .as_deref()
+                    .map(read_pack_type)
+                    .unwrap_or(PackType::Mod);
+
+                let file_size = resolved_pack_path
+                    .as_ref()
+                    .and_then(|p| fs::metadata(p).ok())
+                    .map(|m| m.len())
+                    .or_else(|| acf.map(|a| a.size))
+                    .or_else(|| {
+                        legacy_file
+                            .as_ref()
+                            .and_then(|p| fs::metadata(p).ok())
+                            .map(|m| m.len())
+                    })
+                    .unwrap_or(0);
+
+                let time_updated = acf
+                    .map(|a| a.time_updated)
+                    .filter(|&t| t > 0)
+                    .or_else(|| saved_entry.map(|(_, s)| s.time_updated))
+                    .or_else(|| seed_entry.map(|s| s.time_updated))
+                    .unwrap_or(0);
+
+                let (title, description, enabled, sort_idx) = if let Some((idx, se)) = saved_entry {
+                    (se.title.clone(), se.description.clone(), se.enabled, *idx)
+                } else if let Some(seed) = seed_entry {
+                    let order_idx = runcher_order
+                        .iter()
+                        .position(|id| id == &seed.runcher_id)
+                        .unwrap_or(usize::MAX / 2);
+                    (
+                        seed.title.clone(),
+                        seed.description.clone(),
+                        seed.enabled,
+                        order_idx,
+                    )
+                } else {
+                    let fallback_title = pack_name.trim_end_matches(".pack").replace('_', " ");
+                    (fallback_title, String::new(), false, usize::MAX)
+                };
+
+                if title.is_empty()
+                    || title.ends_with("_legacy.bin")
+                    || (saved_entry.is_none() && seed_entry.is_none())
+                {
+                    missing_meta_ids.push(steam_id.clone());
+                }
+
+                discovered.push((
+                    sort_idx,
+                    WorkshopMod {
+                        steam_id,
+                        title,
+                        pack_name,
+                        pack_path: resolved_pack_path,
+                        workshop_dir: ws_dir,
+                        is_legacy,
+                        pack_type,
+                        enabled,
+                        file_size,
+                        time_updated,
+                        description,
+                        in_game_data,
+                    },
+                ));
+            }
+        }
+    }
+
+    // Sort: enabled / previously ordered mods first by their saved index, then alphabetically by title
+    discovered.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
+    });
+
+    let mods = discovered.into_iter().map(|(_, m)| m).collect();
+    (mods, missing_meta_ids)
+}
+
+pub fn apply_remote_metadata(mods: &mut [WorkshopMod], updates: &[RemoteWorkshopMeta]) {
+    let map: HashMap<&str, &RemoteWorkshopMeta> =
+        updates.iter().map(|u| (u.steam_id.as_str(), u)).collect();
+    for m in mods.iter_mut() {
+        if let Some(meta) = map.get(m.steam_id.as_str()) {
+            if !meta.title.is_empty() {
+                m.title = meta.title.clone();
+            }
+            if !meta.description.is_empty() {
+                m.description = meta.description.clone();
+            }
+            if m.file_size == 0 && meta.file_size > 0 {
+                m.file_size = meta.file_size;
+            }
+            if m.time_updated == 0 && meta.time_updated > 0 {
+                m.time_updated = meta.time_updated;
+            }
+        }
+    }
+}
+
+fn is_in_data_dir(path: &Path, data_dir: Option<&Path>) -> bool {
+    let Some(dd) = data_dir else {
+        return false;
+    };
+    path.parent()
+        .map(|p| {
+            p.to_string_lossy()
+                .eq_ignore_ascii_case(&dd.to_string_lossy())
+        })
+        .unwrap_or(false)
+}
+
+struct SeedMeta {
+    runcher_id: String,
+    title: String,
+    description: String,
+    enabled: bool,
+    data_pack_path: Option<PathBuf>,
+    time_updated: u64,
+}
+
+fn load_runcher_seed() -> HashMap<String, SeedMeta> {
+    let mut map = HashMap::new();
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return map;
+    };
+    let path = PathBuf::from(appdata)
+        .join("FrodoWazEre")
+        .join("runcher")
+        .join("config")
+        .join("game_config")
+        .join("game_config_shogun_2.json");
+
+    let Ok(content) = fs::read_to_string(path) else {
+        return map;
+    };
+    let Ok(cfg) = serde_json::from_str::<RuncherGameConfig>(&content) else {
+        return map;
+    };
+
+    if let Some(mods) = cfg.mods {
+        for (runcher_id, entry) in mods {
+            let Some(steam_id) = entry.steam_id else {
+                continue;
+            };
+            if steam_id.is_empty() {
+                continue;
+            }
+            let _ = entry.pack_type;
+            let _ = entry.file_size;
+
+            let data_pack_path = entry.paths.as_ref().and_then(|paths| {
+                paths.iter().find_map(|raw| {
+                    let cleaned = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+                    let p = PathBuf::from(cleaned);
+                    if cleaned.to_ascii_lowercase().ends_with(".pack")
+                        && cleaned.to_ascii_lowercase().contains(r"\data\")
+                        && p.is_file()
+                    {
+                        Some(p)
+                    } else {
+                        None
+                    }
+                })
+            });
+
+            map.insert(
+                steam_id,
+                SeedMeta {
+                    runcher_id,
+                    title: entry.name.unwrap_or_default(),
+                    description: entry.description.unwrap_or_default(),
+                    enabled: entry.enabled.unwrap_or(false),
+                    data_pack_path,
+                    time_updated: entry.time_updated.unwrap_or(0),
+                },
+            );
+        }
+    }
+
+    map
+}
+
+fn load_runcher_order() -> Vec<String> {
+    let Some(appdata) = std::env::var_os("APPDATA") else {
+        return Vec::new();
+    };
+    let path = PathBuf::from(appdata)
+        .join("FrodoWazEre")
+        .join("runcher")
+        .join("config")
+        .join("game_config")
+        .join("last_load_order_shogun_2.json");
+
+    let Ok(content) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    let Ok(cfg) = serde_json::from_str::<RuncherLastLoadOrder>(&content) else {
+        return Vec::new();
+    };
+    cfg.mods.unwrap_or_default()
+}
