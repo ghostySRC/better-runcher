@@ -8,7 +8,7 @@ Built as a focused alternative to heavier multi-game launchers: starts in millis
 
 - **Shogun 2 Only, Workshop First** — Automatically locates your Steam library, `appworkshop_34330.acf`, and `workshop\content\34330\` via the Windows Registry.
 - **Instant Startup** — Reads only the 8-byte `PFH` header per `.pack` file to classify `Mod` vs `Movie` packs, and syncs missing Workshop titles/descriptions in the background via the Steam Web API.
-- **Direct Game Launch** — Writes `%APPDATA%\The Creative Assembly\Shogun2\scripts\user.script.txt` (using `add_working_directory` and `mod` entries) and launches `shogun2.exe` directly with `SteamAppId=34330`.
+- **Direct Game Launch** — Syncs enabled Workshop `.pack` files into `data/` (via hardlink/copy), writes `%APPDATA%\The Creative Assembly\Shogun2\scripts\user.script.txt`, and launches `shogun2.exe` directly with `SteamAppId=34330`.
 - **Load Order & Filtering** — Search by name, `.pack` filename, or Workshop ID; toggle mods; reorder load order with `▲`/`▼`; inspect mod metadata and live `user.script.txt` output.
 - **Zero-Friction Migration** — On first run, seeds your existing mod names, enabled state, load order, and legacy `.bin` mappings from Runcher's Shogun 2 config if present.
 

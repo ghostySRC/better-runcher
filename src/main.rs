@@ -11,11 +11,17 @@ use std::time::Instant;
 use steam::{discover_steam_paths, fetch_workshop_details, RemoteWorkshopMeta, SteamPaths};
 
 fn main() -> eframe::Result<()> {
+    let mut viewport = egui::ViewportBuilder::default()
+        .with_inner_size([1120.0, 720.0])
+        .with_min_inner_size([820.0, 520.0])
+        .with_title("Better Runcher — Total War: Shogun 2");
+
+    if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
+        viewport = viewport.with_icon(std::sync::Arc::new(icon));
+    }
+
     let options = eframe::NativeOptions {
-        viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1120.0, 720.0])
-            .with_min_inner_size([820.0, 520.0])
-            .with_title("Better Runcher — Total War: Shogun 2"),
+        viewport,
         ..Default::default()
     };
 
@@ -126,7 +132,7 @@ impl BetterRuncherApp {
     fn save_all(&mut self) {
         match (
             save_state(&self.mods),
-            launcher::write_user_script(&self.mods),
+            launcher::write_user_script(&self.mods, self.steam_paths.game_dir.as_deref()),
         ) {
             (Ok(()), Ok((path, count, skipped))) => {
                 self.dirty = false;
