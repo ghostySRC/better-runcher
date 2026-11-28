@@ -1086,29 +1086,9 @@ impl eframe::App for BetterRuncherApp {
                     self.active_tab = ActiveTab::PatchNotes;
                 }
 
-                ui.separator();
-
-                let save_label = if self.dirty { "Save *" } else { "Save" };
-                if ui.button(save_label).clicked() {
-                    self.save_all();
-                }
-
-                if ui.button("↻ Refresh").clicked() {
-                    self.refresh(ctx);
-                }
-
-                if ui.button("Scripts Folder").clicked() {
-                    if let Some(dir) = launcher::user_script_path().parent() {
-                        launcher::open_in_explorer(dir);
-                    }
-                }
-                if let Some(game) = &self.steam_paths.game_dir {
-                    if ui.button("Game Data").clicked() {
-                        launcher::open_in_explorer(&game.join("data"));
-                    }
-                }
-
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.label(egui::RichText::new(format!("v{APP_VERSION}")).weak());
+                    ui.separator();
                     if let Some(upd) = &self.available_update {
                         let upd_btn = egui::Button::new(
                             egui::RichText::new(format!("Update {}", upd.tag))
@@ -1124,34 +1104,38 @@ impl eframe::App for BetterRuncherApp {
                     {
                         self.start_update_check(ctx, false);
                     }
-
-                    if self.active_tab == ActiveTab::Mods {
-                        ui.separator();
-                        ui.checkbox(&mut self.show_script_preview, "Script Preview");
-                        ui.separator();
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "{} / {} enabled",
-                                self.enabled_count(),
-                                self.mods.len()
-                            ))
-                            .strong(),
-                        );
-                    } else {
-                        ui.separator();
-                        ui.label(egui::RichText::new(format!("v{APP_VERSION}")).weak());
-                    }
                 });
             });
 
             if self.active_tab == ActiveTab::Mods {
                 ui.add_space(4.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
+                    let save_label = if self.dirty { "Save *" } else { "Save" };
+                    if ui.button(save_label).clicked() {
+                        self.save_all();
+                    }
+
+                    if ui.button("↻ Refresh").clicked() {
+                        self.refresh(ctx);
+                    }
+
+                    if ui.button("Scripts").clicked() {
+                        if let Some(dir) = launcher::user_script_path().parent() {
+                            launcher::open_in_explorer(dir);
+                        }
+                    }
+                    if let Some(game) = &self.steam_paths.game_dir {
+                        if ui.button("Data").clicked() {
+                            launcher::open_in_explorer(&game.join("data"));
+                        }
+                    }
+
+                    ui.separator();
                     ui.label("Search:");
                     ui.add(
                         egui::TextEdit::singleline(&mut self.search)
-                            .hint_text("Filter by name, .pack, or Workshop ID...")
-                            .desired_width(280.0),
+                            .hint_text("Name, .pack, or ID...")
+                            .desired_width(210.0),
                     );
                     if !self.search.is_empty() && ui.button("✕").clicked() {
                         self.search.clear();
@@ -1180,6 +1164,17 @@ impl eframe::App for BetterRuncherApp {
                     {
                         self.extract_all_legacy();
                     }
+
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "{} / {} enabled",
+                            self.enabled_count(),
+                            self.mods.len()
+                        ))
+                        .strong(),
+                    );
+                    ui.checkbox(&mut self.show_script_preview, "Script Preview");
                 });
             }
             ui.add_space(4.0);
