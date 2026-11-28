@@ -1,4 +1,4 @@
-use crate::mods::{PackType, WorkshopMod};
+use crate::mods::{read_pack_type, PackType, WorkshopMod, VANILLA_PACKS};
 use crate::steam::SHOGUN2_APP_ID;
 use std::collections::HashSet;
 use std::fs;
@@ -79,6 +79,25 @@ fn sync_workshop_packs_to_data(mods: &[WorkshopMod], game_dir: &Path) -> Result<
     let prev_managed = load_managed_packs();
     let mut next_managed = HashSet::new();
 
+    // Restore any Movie packs temporarily parked during Vanilla launch
+    let parked_dir = data_dir.join("_disabled_movies");
+    if parked_dir.is_dir() {
+        if let Ok(entries) = fs::read_dir(&parked_dir) {
+            for entry in entries.flatten() {
+                let src = entry.path();
+                if src.is_file() {
+                    if let Some(fname) = src.file_name() {
+                        let dst = data_dir.join(fname);
+                        if !dst.exists() {
+                            let _ = fs::rename(&src, &dst);
+                        }
+                    }
+                }
+            }
+        }
+        let _ = fs::remove_dir(&parked_dir);
+    }
+
     for m in mods.iter().filter(|m| m.enabled && !m.in_game_data) {
         let Some(src) = &m.pack_path else {
             continue;
@@ -148,6 +167,54 @@ pub fn write_user_script(
     let encoded = encode_utf16le_with_bom(&content);
     fs::write(&path, encoded).map_err(|e| format!("Failed to write user.script.txt: {e}"))?;
     Ok((path, active_count, skipped_legacy))
+}
+
+/// Prepare a clean unmodded launch (preserving saved state.json):
+/// clears user.script.txt, removes managed workshop links, and parks any local Movie packs.
+pub fn prepare_vanilla_launch(game_dir: Option<&Path>) -> Result<usize, String> {
+    let mut parked_movies = 0usize;
+
+    if let Some(dir) = game_dir {
+        let data_dir = dir.join("data");
+        if data_dir.is_dir() {
+            for pack in load_managed_packs() {
+                let target = data_dir.join(&pack);
+                if target.is_file() {
+                    let _ = fs::remove_file(target);
+                }
+            }
+            save_managed_packs(&HashSet::new());
+
+            let parked_dir = data_dir.join("_disabled_movies");
+            if let Ok(entries) = fs::read_dir(&data_dir) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if !p.is_file() {
+                        continue;
+                    }
+                    let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+                    if !name.ends_with(".pack") || VANILLA_PACKS.contains(&name.as_str()) {
+                        continue;
+                    }
+                    if read_pack_type(&p) == PackType::Movie {
+                        let _ = fs::create_dir_all(&parked_dir);
+                        if fs::rename(&p, parked_dir.join(entry.file_name())).is_ok() {
+                            parked_movies += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let path = user_script_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
+    }
+    let encoded = encode_utf16le_with_bom("-- Better Runcher (Vanilla / Multiplayer Mode)\r\n");
+    fs::write(&path, encoded).map_err(|e| format!("Failed to write user.script.txt: {e}"))?;
+    Ok(parked_movies)
 }
 
 pub fn launch_shogun2(game_dir: Option<&Path>) -> Result<(), String> {
