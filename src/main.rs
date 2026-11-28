@@ -3,14 +3,21 @@
 mod launcher;
 mod mods;
 mod steam;
+mod updater;
 mod uploader;
 
 use eframe::egui;
-use mods::{apply_remote_metadata, discover_workshop_mods, save_state, PackType, WorkshopMod};
+use mods::{
+    apply_remote_metadata, discover_workshop_mods, extract_legacy_mod, save_state, PackType,
+    WorkshopMod,
+};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use steam::{discover_steam_paths, fetch_workshop_details, RemoteWorkshopMeta, SteamPaths};
+use updater::{
+    check_for_updates, open_url, ReleaseInfo, APP_VERSION, PATCH_NOTES, RELEASES_PAGE_URL,
+};
 use uploader::{
     download_steamcmd, find_steamcmd, list_local_mod_packs, load_upload_config, pick_file_dialog,
     run_steamcmd_upload, save_upload_config, stage_and_build_vdf, UploadConfig, UploadPreset,
@@ -21,6 +28,7 @@ use uploader::{
 enum ActiveTab {
     Mods,
     Upload,
+    PatchNotes,
 }
 
 enum UploadWorkerMsg {
@@ -33,9 +41,11 @@ enum UploadWorkerMsg {
 
 fn main() -> eframe::Result<()> {
     let mut viewport = egui::ViewportBuilder::default()
-        .with_inner_size([1140.0, 740.0])
-        .with_min_inner_size([840.0, 540.0])
-        .with_title("Better Runcher v0.2.0 — Total War: Shogun 2");
+        .with_inner_size([1160.0, 740.0])
+        .with_min_inner_size([860.0, 540.0])
+        .with_title(format!(
+            "Better Runcher v{APP_VERSION} — Total War: Shogun 2"
+        ));
 
     if let Ok(icon) = eframe::icon_data::from_png_bytes(include_bytes!("../assets/icon.png")) {
         viewport = viewport.with_icon(std::sync::Arc::new(icon));
@@ -72,6 +82,11 @@ struct BetterRuncherApp {
     steamcmd_path: Option<PathBuf>,
     upload_busy: bool,
     upload_rx: Option<Receiver<UploadWorkerMsg>>,
+
+    // Updater state
+    update_rx: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
+    available_update: Option<ReleaseInfo>,
+    update_checking: bool,
 }
 
 impl BetterRuncherApp {
@@ -113,9 +128,13 @@ impl BetterRuncherApp {
             steamcmd_path,
             upload_busy: false,
             upload_rx: None,
+            update_rx: None,
+            available_update: None,
+            update_checking: false,
         };
 
         app.spawn_metadata_fetch(missing_ids, cc.egui_ctx.clone());
+        app.start_update_check(&cc.egui_ctx, true);
         app
     }
 
@@ -214,6 +233,102 @@ impl BetterRuncherApp {
                 }
             }
         }
+
+        if let Some(rx) = &self.update_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_rx = None;
+                self.update_checking = false;
+                match res {
+                    Ok(Some(info)) => {
+                        self.status_msg = format!("Update available: {}", info.tag);
+                        self.available_update = Some(info);
+                    }
+                    Ok(None) => {
+                        if self.status_msg.starts_with("Checking") {
+                            self.status_msg =
+                                format!("Better Runcher v{APP_VERSION} is up to date.");
+                        }
+                    }
+                    Err(e) => {
+                        if self.status_msg.starts_with("Checking") {
+                            self.status_msg = e;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        if self.update_checking {
+            return;
+        }
+        self.update_checking = true;
+        if !silent {
+            self.status_msg = "Checking GitHub for updates...".to_string();
+        }
+        let (tx, rx) = mpsc::channel();
+        self.update_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = check_for_updates();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn launch_vanilla(&mut self) {
+        let _ = save_state(&self.mods);
+        match launcher::prepare_vanilla_launch(self.steam_paths.game_dir.as_deref()) {
+            Ok(parked) => {
+                if let Err(e) = launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
+                    self.status_msg = e;
+                } else if parked > 0 {
+                    self.status_msg = format!(
+                        "Launched Vanilla Shogun 2 (parked {parked} Movie packs; modlist preserved)."
+                    );
+                } else {
+                    self.status_msg =
+                        "Launched Vanilla Shogun 2 (modlist preserved in state.json).".to_string();
+                }
+            }
+            Err(e) => {
+                self.status_msg = format!("Vanilla launch error: {e}");
+            }
+        }
+    }
+
+    fn extract_legacy_by_id(&mut self, steam_id: &str) {
+        let game_dir = self.steam_paths.game_dir.clone();
+        if let Some(m) = self.mods.iter_mut().find(|m| m.steam_id == steam_id) {
+            match extract_legacy_mod(m, game_dir.as_deref()) {
+                Ok(msg) => {
+                    let _ = save_state(&self.mods);
+                    self.status_msg = msg;
+                }
+                Err(e) => {
+                    self.status_msg = format!("Extract failed: {e}");
+                }
+            }
+        }
+    }
+
+    fn extract_all_legacy(&mut self) {
+        let game_dir = self.steam_paths.game_dir.clone();
+        let mut ok_count = 0usize;
+        let mut err_count = 0usize;
+        for m in &mut self.mods {
+            if m.is_legacy && m.pack_path.is_none() {
+                match extract_legacy_mod(m, game_dir.as_deref()) {
+                    Ok(_) => ok_count += 1,
+                    Err(_) => err_count += 1,
+                }
+            }
+        }
+        let _ = save_state(&self.mods);
+        self.status_msg = format!(
+            "Extracted {ok_count} legacy mods/maps ({err_count} failed or already extracted)."
+        );
     }
 
     fn save_all(&mut self) {
@@ -357,6 +472,14 @@ impl BetterRuncherApp {
                             launcher::open_in_explorer(&m.workshop_dir);
                         }
                     });
+                    if m.is_legacy && m.pack_path.is_none() {
+                        let id_to_extract = m.steam_id.clone();
+                        ui.add_space(4.0);
+                        if ui.button("Extract Legacy Mod / Map").clicked() {
+                            self.extract_legacy_by_id(&id_to_extract);
+                            return;
+                        }
+                    }
                     ui.separator();
 
                     egui::Grid::new("mod_meta_grid")
@@ -853,6 +976,71 @@ impl BetterRuncherApp {
             });
         });
     }
+
+    fn render_patch_notes_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading(format!(
+                    "Better Runcher Patch Notes (Current: v{APP_VERSION})"
+                ));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui.button("Open GitHub Releases").clicked() {
+                        open_url(RELEASES_PAGE_URL);
+                    }
+                    if ui
+                        .add_enabled(
+                            !self.update_checking,
+                            egui::Button::new("Check for Updates"),
+                        )
+                        .clicked()
+                    {
+                        self.start_update_check(ctx, false);
+                    }
+                });
+            });
+            ui.separator();
+
+            if let Some(upd) = &self.available_update {
+                egui::Frame::group(ui.style())
+                    .fill(egui::Color32::from_rgb(28, 56, 38))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("New release available: {}", upd.tag))
+                                    .strong()
+                                    .color(egui::Color32::LIGHT_GREEN),
+                            );
+                            let target = upd.download_url.as_deref().unwrap_or(&upd.html_url);
+                            if ui.button("Download Update").clicked() {
+                                open_url(target);
+                            }
+                        });
+                        if !upd.body.trim().is_empty() {
+                            ui.add_space(4.0);
+                            ui.label(upd.body.trim());
+                        }
+                    });
+                ui.add_space(8.0);
+            }
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                for entry in PATCH_NOTES {
+                    egui::Frame::group(ui.style()).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new(entry.version).heading().strong());
+                            ui.label(egui::RichText::new(format!("— {}", entry.date)).weak());
+                        });
+                        ui.add_space(4.0);
+                        for item in entry.highlights {
+                            ui.label(format!("• {item}"));
+                        }
+                    });
+                    ui.add_space(8.0);
+                }
+            });
+        });
+    }
 }
 
 impl eframe::App for BetterRuncherApp {
@@ -872,6 +1060,11 @@ impl eframe::App for BetterRuncherApp {
                     self.launch_game();
                 }
 
+                let vanilla_btn = egui::Button::new("Launch Vanilla (MP)");
+                if ui.add(vanilla_btn).clicked() {
+                    self.launch_vanilla();
+                }
+
                 ui.separator();
 
                 if ui
@@ -885,6 +1078,12 @@ impl eframe::App for BetterRuncherApp {
                     .clicked()
                 {
                     self.active_tab = ActiveTab::Upload;
+                }
+                if ui
+                    .selectable_label(self.active_tab == ActiveTab::PatchNotes, "Patch Notes")
+                    .clicked()
+                {
+                    self.active_tab = ActiveTab::PatchNotes;
                 }
 
                 ui.separator();
@@ -910,7 +1109,24 @@ impl eframe::App for BetterRuncherApp {
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if let Some(upd) = &self.available_update {
+                        let upd_btn = egui::Button::new(
+                            egui::RichText::new(format!("Update {}", upd.tag))
+                                .color(egui::Color32::WHITE),
+                        )
+                        .fill(egui::Color32::from_rgb(44, 108, 176));
+                        if ui.add(upd_btn).clicked() {
+                            open_url(upd.download_url.as_deref().unwrap_or(&upd.html_url));
+                        }
+                    } else if ui
+                        .add_enabled(!self.update_checking, egui::Button::new("Check Updates"))
+                        .clicked()
+                    {
+                        self.start_update_check(ctx, false);
+                    }
+
                     if self.active_tab == ActiveTab::Mods {
+                        ui.separator();
                         ui.checkbox(&mut self.show_script_preview, "Script Preview");
                         ui.separator();
                         ui.label(
@@ -922,7 +1138,8 @@ impl eframe::App for BetterRuncherApp {
                             .strong(),
                         );
                     } else {
-                        ui.label(egui::RichText::new("v0.2.0").weak());
+                        ui.separator();
+                        ui.label(egui::RichText::new(format!("v{APP_VERSION}")).weak());
                     }
                 });
             });
@@ -955,6 +1172,14 @@ impl eframe::App for BetterRuncherApp {
                         }
                         self.dirty = true;
                     }
+                    if self
+                        .mods
+                        .iter()
+                        .any(|m| m.is_legacy && m.pack_path.is_none())
+                        && ui.button("Extract All Legacy").clicked()
+                    {
+                        self.extract_all_legacy();
+                    }
                 });
             }
             ui.add_space(4.0);
@@ -963,7 +1188,7 @@ impl eframe::App for BetterRuncherApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status_msg);
-                if self.meta_rx.is_some() || self.upload_busy {
+                if self.meta_rx.is_some() || self.upload_busy || self.update_checking {
                     ui.spinner();
                 }
             });
@@ -972,6 +1197,7 @@ impl eframe::App for BetterRuncherApp {
         match self.active_tab {
             ActiveTab::Mods => self.render_mods_ui(ctx),
             ActiveTab::Upload => self.render_upload_ui(ctx),
+            ActiveTab::PatchNotes => self.render_patch_notes_ui(ctx),
         }
     }
 }

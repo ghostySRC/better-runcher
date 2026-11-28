@@ -1,6 +1,6 @@
 [package]
 name = "better-runcher"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 authors = ["ghostySRC"]
 license = "MIT"
@@ -9,6 +9,7 @@ description = "Fast, lightweight Rust mod launcher for Total War: Shogun 2 (Stea
 [dependencies]
 eframe = "0.31"
 egui = "0.31"
+flate2 = "1.1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 ureq = { version = "2.12", features = ["json"] }
