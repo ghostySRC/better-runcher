@@ -1,8 +1,30 @@
 # Better Runcher
 
+[![Latest Release](https://img.shields.io/github/v/release/ghostySRC/better-runcher?style=flat-square)](https://github.com/ghostySRC/better-runcher/releases/latest)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg?style=flat-square)](LICENSE)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-orange.svg?style=flat-square)](https://www.rust-lang.org/)
+
 A fast, lightweight mod launcher built in Rust specifically for **Total War: SHOGUN 2** using your Steam Workshop subscriptions.
 
 Built as a focused alternative to heavier multi-game launchers: starts in milliseconds, reads only `.pack` headers instead of parsing entire archives, and launches `shogun2.exe` directly so it bypasses CA's 2023 mod menu (which breaks custom maps and certain Workshop mods).
+
+## Download & Quick Start
+
+No Rust or coding tools required—just download and run:
+
+1. Download the latest `better-runcher.exe` from the [**Releases page**](https://github.com/ghostySRC/better-runcher/releases/latest).
+2. Run `better-runcher.exe` (portable—place it anywhere).
+3. It automatically detects your Steam library, Shogun 2 install, and Workshop mods. If you already use Runcher, your mod names, load order, and enabled mods are imported on first launch.
+
+> [!NOTE]
+> Because the executable is not code-signed, Windows SmartScreen may show a warning on first run. Click **More info → Run anyway** to launch.
+
+## Why Better Runcher?
+
+- **Fixes Broken Custom Maps & Mods** — Bypasses CA's 2023 mod menu by launching `shogun2.exe` directly.
+- **Instant Startup** — Reads only 8-byte `.pack` headers instead of parsing entire archives.
+- **1-Click Vanilla Multiplayer** — Switch to unmodded Shogun 2 for MP without losing your saved modlist or load order.
+- **Built for Modders Too** — Includes a built-in `_legacy.bin` extractor and a fast Steam Workshop uploader.
 
 ## Features
 
