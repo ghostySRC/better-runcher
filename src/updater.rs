@@ -95,8 +95,19 @@ pub fn cleanup_old_update_binary() {
     }
 }
 
-/// Download the new release `.exe`, swap it with the running binary, and return the path to relaunch.
-pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> {
+#[derive(Debug, Clone)]
+pub enum UpdateProgress {
+    Downloading { downloaded: u64, total: Option<u64> },
+    Installing,
+    Finished(Result<PathBuf, String>),
+}
+
+/// Download the new release `.exe` with progress callbacks, swap it with the running binary,
+/// and return the path to relaunch.
+pub fn download_and_apply_update_with_progress(
+    download_url: &str,
+    mut on_progress: impl FnMut(UpdateProgress),
+) -> Result<PathBuf, String> {
     let current_exe =
         std::env::current_exe().map_err(|e| format!("Failed to locate current exe: {e}"))?;
     let parent = current_exe
@@ -111,15 +122,34 @@ pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> 
         .call()
         .map_err(|e| format!("Failed to download update: {e}"))?;
 
-    let mut bytes = Vec::new();
-    resp.into_reader()
-        .take(50 * 1024 * 1024)
-        .read_to_end(&mut bytes)
-        .map_err(|e| format!("Failed reading update stream: {e}"))?;
+    let total = resp
+        .header("Content-Length")
+        .and_then(|s| s.parse::<u64>().ok());
+
+    let mut reader = resp.into_reader().take(50 * 1024 * 1024);
+    let mut bytes = Vec::with_capacity(total.unwrap_or(8 * 1024 * 1024) as usize);
+    let mut buf = [0u8; 32 * 1024];
+    let mut downloaded = 0u64;
+
+    on_progress(UpdateProgress::Downloading { downloaded, total });
+
+    loop {
+        let n = reader
+            .read(&mut buf)
+            .map_err(|e| format!("Failed reading update stream: {e}"))?;
+        if n == 0 {
+            break;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        downloaded += n as u64;
+        on_progress(UpdateProgress::Downloading { downloaded, total });
+    }
 
     if bytes.len() < 100 * 1024 || &bytes[0..2] != b"MZ" {
         return Err("Downloaded file is not a valid Windows executable.".to_string());
     }
+
+    on_progress(UpdateProgress::Installing);
 
     fs::write(&staged_exe, &bytes)
         .map_err(|e| format!("Failed to write staged update: {e}"))?;
@@ -148,6 +178,14 @@ pub struct PatchNoteEntry {
 }
 
 pub const PATCH_NOTES: &[PatchNoteEntry] = &[
+    PatchNoteEntry {
+        version: "v0.4.3",
+        date: "2026-11-29",
+        highlights: &[
+            "Added live download progress bar (with MB progress & percentage) during in-app updates.",
+            "Startup update auto-check verified.",
+        ],
+    },
     PatchNoteEntry {
         version: "v0.4.2",
         date: "2026-11-29",

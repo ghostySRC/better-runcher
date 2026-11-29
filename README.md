@@ -33,7 +33,7 @@ No fluff, just download and run:
 - **Direct Game Launch** — Syncs enabled Workshop `.pack` files into `data/` (via hardlink/copy), writes `%APPDATA%\The Creative Assembly\Shogun2\scripts\user.script.txt`, and launches `shogun2.exe` directly with `SteamAppId=34330`.
 - **Load Order & Filtering** — Enabled mods are pinned to the top while preserving load order; search by name, `.pack` filename, or Workshop ID; reorder load order with `▲`/`▼`; inspect mod metadata and live `user.script.txt` output.
 - **Crash Tracer & Pack Conflict Scanner (v0.4.0)** — Monitors `shogun2.exe` exits, queries Windows Event Log crash reports, decodes NTSTATUS exit codes & faulting modules, inspects Shogun 2 logs and `.mdmp` dumps, and scans enabled `.pack` file tables for overlapping `db/`, `startpos.esf`, and `script/` conflicts with load-order solutions.
-- **In-App Auto-Updater & Patch Notes (v0.4.1)** — Checks GitHub Releases for newer builds, downloads and swaps the executable in-place, and restarts Better Runcher automatically.
+- **In-App Auto-Updater & Patch Notes (v0.4.3)** — Automatically checks GitHub Releases on startup, downloads updates with a live progress bar, swaps the executable in-place, and restarts Better Runcher automatically.
 - **Built-in `_legacy.bin` Extractor (v0.3.0)** — Decompresses legacy Workshop mods and map archives directly into `data/` or `Shogun2/maps/`.
 - **Clean Vanilla / Multiplayer Launch (v0.3.0)** — One-click **Launch Vanilla (MP)** launches unmodded Shogun 2 without losing your saved modlist or load order.
 - **Fast Workshop Uploader (v0.2.0)** — Stage any `.pack` mod or map, pick a preview image, save reusable upload presets, and publish or update directly on the Shogun 2 Steam Workshop via SteamCMD (with 1-click SteamCMD setup).

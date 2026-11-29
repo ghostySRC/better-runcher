@@ -19,8 +19,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use steam::{discover_steam_paths, fetch_workshop_details, RemoteWorkshopMeta, SteamPaths};
 use updater::{
-    check_for_updates, cleanup_old_update_binary, download_and_apply_update, open_url, ReleaseInfo,
-    APP_VERSION, PATCH_NOTES, RELEASES_PAGE_URL,
+    check_for_updates, cleanup_old_update_binary, download_and_apply_update_with_progress,
+    open_url, ReleaseInfo, UpdateProgress, APP_VERSION, PATCH_NOTES, RELEASES_PAGE_URL,
 };
 use uploader::{
     download_steamcmd, find_steamcmd, list_local_mod_packs, load_upload_config, pick_file_dialog,
@@ -93,7 +93,9 @@ struct BetterRuncherApp {
     available_update: Option<ReleaseInfo>,
     update_checking: bool,
     update_applying: bool,
-    update_apply_rx: Option<Receiver<Result<PathBuf, String>>>,
+    update_installing: bool,
+    update_progress: Option<(u64, Option<u64>)>,
+    update_apply_rx: Option<Receiver<UpdateProgress>>,
 
     // Crash tracer state
     game_running: bool,
@@ -148,6 +150,8 @@ impl BetterRuncherApp {
             available_update: None,
             update_checking: false,
             update_applying: false,
+            update_installing: false,
+            update_progress: None,
             update_apply_rx: None,
             game_running: false,
             game_exit_rx: None,
@@ -318,9 +322,39 @@ impl BetterRuncherApp {
         }
 
         if let Some(rx) = &self.update_apply_rx {
-            if let Ok(res) = rx.try_recv() {
+            let mut finished = None;
+            while let Ok(msg) = rx.try_recv() {
+                match msg {
+                    UpdateProgress::Downloading { downloaded, total } => {
+                        self.update_progress = Some((downloaded, total));
+                        self.update_installing = false;
+                        self.status_msg = match total {
+                            Some(t) if t > 0 => format!(
+                                "Downloading update: {:.2} / {:.2} MB",
+                                downloaded as f64 / (1024.0 * 1024.0),
+                                t as f64 / (1024.0 * 1024.0)
+                            ),
+                            _ => format!(
+                                "Downloading update: {:.2} MB",
+                                downloaded as f64 / (1024.0 * 1024.0)
+                            ),
+                        };
+                    }
+                    UpdateProgress::Installing => {
+                        self.update_installing = true;
+                        self.status_msg = "Swapping executable and restarting...".to_string();
+                    }
+                    UpdateProgress::Finished(res) => {
+                        finished = Some(res);
+                    }
+                }
+            }
+
+            if let Some(res) = finished {
                 self.update_apply_rx = None;
                 self.update_applying = false;
+                self.update_installing = false;
+                self.update_progress = None;
                 match res {
                     Ok(exe_path) => {
                         if std::process::Command::new(&exe_path).spawn().is_ok() {
@@ -398,6 +432,29 @@ impl BetterRuncherApp {
         });
     }
 
+    fn update_progress_bar_state(&self) -> (f32, String) {
+        if self.update_installing {
+            return (1.0, "Installing & restarting...".to_string());
+        }
+        match self.update_progress {
+            Some((dl, Some(total))) if total > 0 => {
+                let frac = (dl as f64 / total as f64).clamp(0.0, 1.0) as f32;
+                let label = format!(
+                    "{:.1} / {:.1} MB ({:.0}%)",
+                    dl as f64 / (1024.0 * 1024.0),
+                    total as f64 / (1024.0 * 1024.0),
+                    frac * 100.0
+                );
+                (frac, label)
+            }
+            Some((dl, _)) => (
+                0.0,
+                format!("Downloading {:.1} MB...", dl as f64 / (1024.0 * 1024.0)),
+            ),
+            None => (0.0, "Starting download...".to_string()),
+        }
+    }
+
     fn start_apply_update(&mut self, ctx: &egui::Context) {
         if self.update_applying {
             return;
@@ -411,13 +468,18 @@ impl BetterRuncherApp {
         };
 
         self.update_applying = true;
+        self.update_installing = false;
+        self.update_progress = Some((0, None));
         self.status_msg = format!("Downloading and installing {}...", upd.tag);
         let (tx, rx) = mpsc::channel();
         self.update_apply_rx = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = download_and_apply_update(&url);
-            let _ = tx.send(res);
+            let res = download_and_apply_update_with_progress(&url, |prog| {
+                let _ = tx.send(prog);
+                ctx.request_repaint();
+            });
+            let _ = tx.send(UpdateProgress::Finished(res));
             ctx.request_repaint();
         });
     }
@@ -1199,6 +1261,15 @@ impl BetterRuncherApp {
                                 trigger_update = true;
                             }
                         });
+                        if self.update_applying {
+                            ui.add_space(6.0);
+                            let (frac, label) = self.update_progress_bar_state();
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(label)
+                                    .animate(self.update_installing),
+                            );
+                        }
                         if !upd.body.trim().is_empty() {
                             ui.add_space(4.0);
                             ui.label(upd.body.trim());
@@ -1586,6 +1657,16 @@ impl eframe::App for BetterRuncherApp {
                     || self.crash_scanning
                 {
                     ui.spinner();
+                }
+                if self.update_applying {
+                    ui.separator();
+                    let (frac, label) = self.update_progress_bar_state();
+                    ui.add(
+                        egui::ProgressBar::new(frac)
+                            .desired_width(180.0)
+                            .text(label)
+                            .animate(self.update_installing),
+                    );
                 }
                 if self.game_running {
                     ui.separator();
