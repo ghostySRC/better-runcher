@@ -19,7 +19,8 @@ use std::sync::mpsc::{self, Receiver};
 use std::time::Instant;
 use steam::{discover_steam_paths, fetch_workshop_details, RemoteWorkshopMeta, SteamPaths};
 use updater::{
-    check_for_updates, open_url, ReleaseInfo, APP_VERSION, PATCH_NOTES, RELEASES_PAGE_URL,
+    check_for_updates, cleanup_old_update_binary, download_and_apply_update, open_url, ReleaseInfo,
+    APP_VERSION, PATCH_NOTES, RELEASES_PAGE_URL,
 };
 use uploader::{
     download_steamcmd, find_steamcmd, list_local_mod_packs, load_upload_config, pick_file_dialog,
@@ -91,6 +92,8 @@ struct BetterRuncherApp {
     update_rx: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
     available_update: Option<ReleaseInfo>,
     update_checking: bool,
+    update_applying: bool,
+    update_apply_rx: Option<Receiver<Result<PathBuf, String>>>,
 
     // Crash tracer state
     game_running: bool,
@@ -103,6 +106,7 @@ struct BetterRuncherApp {
 
 impl BetterRuncherApp {
     fn new(cc: &eframe::CreationContext<'_>) -> Self {
+        cleanup_old_update_binary();
         cc.egui_ctx.set_visuals(egui::Visuals::dark());
         let start = Instant::now();
         let steam_paths = discover_steam_paths();
@@ -143,6 +147,8 @@ impl BetterRuncherApp {
             update_rx: None,
             available_update: None,
             update_checking: false,
+            update_applying: false,
+            update_apply_rx: None,
             game_running: false,
             game_exit_rx: None,
             last_live_exit: None,
@@ -310,6 +316,27 @@ impl BetterRuncherApp {
                 self.crash_report = Some(report);
             }
         }
+
+        if let Some(rx) = &self.update_apply_rx {
+            if let Ok(res) = rx.try_recv() {
+                self.update_apply_rx = None;
+                self.update_applying = false;
+                match res {
+                    Ok(exe_path) => {
+                        if std::process::Command::new(&exe_path).spawn().is_ok() {
+                            std::process::exit(0);
+                        } else {
+                            self.status_msg =
+                                "Update installed! Please restart Better Runcher manually."
+                                    .to_string();
+                        }
+                    }
+                    Err(e) => {
+                        self.status_msg = format!("Auto-update failed: {e}");
+                    }
+                }
+            }
+        }
     }
 
     fn spawn_game_watcher(
@@ -366,6 +393,30 @@ impl BetterRuncherApp {
         let ctx = ctx.clone();
         std::thread::spawn(move || {
             let res = check_for_updates();
+            let _ = tx.send(res);
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_apply_update(&mut self, ctx: &egui::Context) {
+        if self.update_applying {
+            return;
+        }
+        let Some(upd) = &self.available_update else {
+            return;
+        };
+        let Some(url) = upd.download_url.clone() else {
+            open_url(&upd.html_url);
+            return;
+        };
+
+        self.update_applying = true;
+        self.status_msg = format!("Downloading and installing {}...", upd.tag);
+        let (tx, rx) = mpsc::channel();
+        self.update_apply_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let res = download_and_apply_update(&url);
             let _ = tx.send(res);
             ctx.request_repaint();
         });
@@ -1125,6 +1176,7 @@ impl BetterRuncherApp {
             });
             ui.separator();
 
+            let mut trigger_update = false;
             if let Some(upd) = &self.available_update {
                 egui::Frame::group(ui.style())
                     .fill(egui::Color32::from_rgb(28, 56, 38))
@@ -1135,9 +1187,16 @@ impl BetterRuncherApp {
                                     .strong()
                                     .color(egui::Color32::LIGHT_GREEN),
                             );
-                            let target = upd.download_url.as_deref().unwrap_or(&upd.html_url);
-                            if ui.button("Download Update").clicked() {
-                                open_url(target);
+                            let btn_text = if self.update_applying {
+                                "Installing Update..."
+                            } else {
+                                "Install & Restart"
+                            };
+                            if ui
+                                .add_enabled(!self.update_applying, egui::Button::new(btn_text))
+                                .clicked()
+                            {
+                                trigger_update = true;
                             }
                         });
                         if !upd.body.trim().is_empty() {
@@ -1146,6 +1205,9 @@ impl BetterRuncherApp {
                         }
                     });
                 ui.add_space(8.0);
+            }
+            if trigger_update {
+                self.start_apply_update(ctx);
             }
 
             egui::ScrollArea::vertical().show(ui, |ui| {
@@ -1420,13 +1482,17 @@ impl eframe::App for BetterRuncherApp {
                     ui.label(egui::RichText::new(format!("v{APP_VERSION}")).weak());
                     ui.separator();
                     if let Some(upd) = &self.available_update {
+                        let label = if self.update_applying {
+                            "Installing...".to_string()
+                        } else {
+                            format!("Install {}", upd.tag)
+                        };
                         let upd_btn = egui::Button::new(
-                            egui::RichText::new(format!("Update {}", upd.tag))
-                                .color(egui::Color32::WHITE),
+                            egui::RichText::new(label).color(egui::Color32::WHITE),
                         )
                         .fill(egui::Color32::from_rgb(44, 108, 176));
-                        if ui.add(upd_btn).clicked() {
-                            open_url(upd.download_url.as_deref().unwrap_or(&upd.html_url));
+                        if ui.add_enabled(!self.update_applying, upd_btn).clicked() {
+                            self.start_apply_update(ctx);
                         }
                     } else if ui
                         .add_enabled(!self.update_checking, egui::Button::new("Check Updates"))
@@ -1516,6 +1582,7 @@ impl eframe::App for BetterRuncherApp {
                 if self.meta_rx.is_some()
                     || self.upload_busy
                     || self.update_checking
+                    || self.update_applying
                     || self.crash_scanning
                 {
                     ui.spinner();

@@ -1,4 +1,7 @@
 use serde::Deserialize;
+use std::fs;
+use std::io::Read;
+use std::path::PathBuf;
 use std::process::Command;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -82,6 +85,62 @@ pub fn open_url(url: &str) {
     let _ = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 }
 
+/// Remove leftover `.exe.old` from a previous in-app self-update.
+pub fn cleanup_old_update_binary() {
+    if let Ok(exe) = std::env::current_exe() {
+        let old = exe.with_extension("exe.old");
+        if old.is_file() {
+            let _ = fs::remove_file(old);
+        }
+    }
+}
+
+/// Download the new release `.exe`, swap it with the running binary, and return the path to relaunch.
+pub fn download_and_apply_update(download_url: &str) -> Result<PathBuf, String> {
+    let current_exe =
+        std::env::current_exe().map_err(|e| format!("Failed to locate current exe: {e}"))?;
+    let parent = current_exe
+        .parent()
+        .ok_or_else(|| "Current exe has no parent directory".to_string())?;
+
+    let staged_exe = parent.join("better-runcher.exe.new");
+    let old_exe = current_exe.with_extension("exe.old");
+
+    let resp = ureq::get(download_url)
+        .set("User-Agent", "better-runcher")
+        .call()
+        .map_err(|e| format!("Failed to download update: {e}"))?;
+
+    let mut bytes = Vec::new();
+    resp.into_reader()
+        .take(50 * 1024 * 1024)
+        .read_to_end(&mut bytes)
+        .map_err(|e| format!("Failed reading update stream: {e}"))?;
+
+    if bytes.len() < 100 * 1024 || &bytes[0..2] != b"MZ" {
+        return Err("Downloaded file is not a valid Windows executable.".to_string());
+    }
+
+    fs::write(&staged_exe, &bytes)
+        .map_err(|e| format!("Failed to write staged update: {e}"))?;
+
+    if old_exe.exists() {
+        let _ = fs::remove_file(&old_exe);
+    }
+
+    if let Err(e) = fs::rename(&current_exe, &old_exe) {
+        let _ = fs::remove_file(&staged_exe);
+        return Err(format!("Failed to stage current executable: {e}"));
+    }
+
+    if let Err(e) = fs::rename(&staged_exe, &current_exe) {
+        let _ = fs::rename(&old_exe, &current_exe);
+        return Err(format!("Failed to install new executable: {e}"));
+    }
+
+    Ok(current_exe)
+}
+
 pub struct PatchNoteEntry {
     pub version: &'static str,
     pub date: &'static str,
@@ -89,6 +148,13 @@ pub struct PatchNoteEntry {
 }
 
 pub const PATCH_NOTES: &[PatchNoteEntry] = &[
+    PatchNoteEntry {
+        version: "v0.4.1",
+        date: "2026-11-29",
+        highlights: &[
+            "In-app auto-updater: clicking Install Update downloads the new build, swaps the executable in-place, and restarts Better Runcher automatically.",
+        ],
+    },
     PatchNoteEntry {
         version: "v0.4.0",
         date: "2026-11-29",
