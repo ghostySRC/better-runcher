@@ -90,6 +90,15 @@ pub struct PatchNoteEntry {
 
 pub const PATCH_NOTES: &[PatchNoteEntry] = &[
     PatchNoteEntry {
+        version: "v0.4.0",
+        date: "2026-11-29",
+        highlights: &[
+            "Enabled mods pinned to top: enabled mods always stay at the top of the mod list while preserving relative load order.",
+            "Crash Tracer tab: monitors shogun2.exe exits, queries Windows Event Log crash reports, decodes NTSTATUS exit codes & faulting modules, and scans .mdmp dumps and Shogun 2 logs.",
+            "Active .pack conflict scanner: inspects PFH2/PFH3/PFH4 mod file tables to detect overlapping db/, startpos.esf, and script/ edits with load-order solutions.",
+        ],
+    },
+    PatchNoteEntry {
         version: "v0.3.0",
         date: "2026-11-28",
         highlights: &[
