@@ -10,7 +10,7 @@ Built as a focused alternative to heavier multi-game launchers: starts in millis
 
 ## Download & Quick Start
 
-No Rust or coding tools required—just download and run:
+No fluff, just download and run:
 
 1. Download the latest `better-runcher.exe` from the [**Releases page**](https://github.com/ghostySRC/better-runcher/releases/latest).
 2. Run `better-runcher.exe` (portable—place it anywhere).
