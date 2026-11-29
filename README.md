@@ -31,10 +31,11 @@ No fluff, just download and run:
 - **Shogun 2 Only, Workshop First** — Automatically locates your Steam library, `appworkshop_34330.acf`, and `workshop\content\34330\` via the Windows Registry.
 - **Instant Startup** — Reads only the 8-byte `PFH` header per `.pack` file to classify `Mod` vs `Movie` packs, and syncs missing Workshop titles/descriptions in the background via the Steam Web API.
 - **Direct Game Launch** — Syncs enabled Workshop `.pack` files into `data/` (via hardlink/copy), writes `%APPDATA%\The Creative Assembly\Shogun2\scripts\user.script.txt`, and launches `shogun2.exe` directly with `SteamAppId=34330`.
-- **Load Order & Filtering** — Search by name, `.pack` filename, or Workshop ID; toggle mods; reorder load order with `▲`/`▼`; inspect mod metadata and live `user.script.txt` output.
+- **Load Order & Filtering** — Enabled mods are pinned to the top while preserving load order; search by name, `.pack` filename, or Workshop ID; reorder load order with `▲`/`▼`; inspect mod metadata and live `user.script.txt` output.
+- **Crash Tracer & Pack Conflict Scanner (v0.4.0)** — Monitors `shogun2.exe` exits, queries Windows Event Log crash reports, decodes NTSTATUS exit codes & faulting modules, inspects Shogun 2 logs and `.mdmp` dumps, and scans enabled `.pack` file tables for overlapping `db/`, `startpos.esf`, and `script/` conflicts with load-order solutions.
+- **In-App Auto-Updater & Patch Notes (v0.4.1)** — Checks GitHub Releases for newer builds, downloads and swaps the executable in-place, and restarts Better Runcher automatically.
 - **Built-in `_legacy.bin` Extractor (v0.3.0)** — Decompresses legacy Workshop mods and map archives directly into `data/` or `Shogun2/maps/`.
 - **Clean Vanilla / Multiplayer Launch (v0.3.0)** — One-click **Launch Vanilla (MP)** launches unmodded Shogun 2 without losing your saved modlist or load order.
-- **GitHub Update Checker & Patch Notes (v0.3.0)** — Checks GitHub Releases for newer builds and includes in-app patch notes.
 - **Fast Workshop Uploader (v0.2.0)** — Stage any `.pack` mod or map, pick a preview image, save reusable upload presets, and publish or update directly on the Shogun 2 Steam Workshop via SteamCMD (with 1-click SteamCMD setup).
 - **Zero-Friction Migration** — On first run, seeds your existing mod names, enabled state, load order, and legacy `.bin` mappings from Runcher's Shogun 2 config if present.
 

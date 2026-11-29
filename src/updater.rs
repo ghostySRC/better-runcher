@@ -149,6 +149,13 @@ pub struct PatchNoteEntry {
 
 pub const PATCH_NOTES: &[PatchNoteEntry] = &[
     PatchNoteEntry {
+        version: "v0.4.2",
+        date: "2026-11-29",
+        highlights: &[
+            "Updated README documentation and verified in-app auto-updater release.",
+        ],
+    },
+    PatchNoteEntry {
         version: "v0.4.1",
         date: "2026-11-29",
         highlights: &[
