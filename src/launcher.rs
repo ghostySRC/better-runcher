@@ -217,7 +217,7 @@ pub fn prepare_vanilla_launch(game_dir: Option<&Path>) -> Result<usize, String> 
     Ok(parked_movies)
 }
 
-pub fn launch_shogun2(game_dir: Option<&Path>) -> Result<(), String> {
+pub fn launch_shogun2(game_dir: Option<&Path>) -> Result<std::process::Child, String> {
     let dir = game_dir.ok_or_else(|| {
         "Total War: SHOGUN 2 install directory not found. Cannot launch shogun2.exe directly."
             .to_string()
@@ -231,8 +231,7 @@ pub fn launch_shogun2(game_dir: Option<&Path>) -> Result<(), String> {
         .env("SteamAppId", SHOGUN2_APP_ID)
         .env("SteamGameId", SHOGUN2_APP_ID)
         .spawn()
-        .map_err(|e| format!("Failed to launch shogun2.exe: {e}"))?;
-    Ok(())
+        .map_err(|e| format!("Failed to launch shogun2.exe: {e}"))
 }
 
 pub fn open_in_explorer(path: &Path) {

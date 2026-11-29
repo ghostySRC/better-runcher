@@ -408,14 +408,21 @@ pub fn discover_workshop_mods(paths: &SteamPaths) -> (Vec<WorkshopMod>, Vec<Stri
         }
     }
 
-    // Sort: enabled / previously ordered mods first by their saved index, then alphabetically by title
+    // Sort: enabled mods first (preserving saved order), then disabled mods by saved index / title
     discovered.sort_by(|a, b| {
-        a.0.cmp(&b.0)
+        (!a.1.enabled)
+            .cmp(&!b.1.enabled)
+            .then_with(|| a.0.cmp(&b.0))
             .then_with(|| a.1.title.to_lowercase().cmp(&b.1.title.to_lowercase()))
     });
 
     let mods = discovered.into_iter().map(|(_, m)| m).collect();
     (mods, missing_meta_ids)
+}
+
+/// Stably move all enabled mods to the top while preserving relative load order within each group.
+pub fn sort_enabled_first(mods: &mut [WorkshopMod]) {
+    mods.sort_by_key(|m| !m.enabled);
 }
 
 pub fn apply_remote_metadata(mods: &mut [WorkshopMod], updates: &[RemoteWorkshopMeta]) {
@@ -653,4 +660,39 @@ fn load_runcher_order() -> Vec<String> {
         return Vec::new();
     };
     cfg.mods.unwrap_or_default()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_mod(id: &str, enabled: bool) -> WorkshopMod {
+        WorkshopMod {
+            steam_id: id.to_string(),
+            title: id.to_string(),
+            pack_name: format!("{id}.pack"),
+            pack_path: None,
+            workshop_dir: PathBuf::new(),
+            is_legacy: false,
+            pack_type: PackType::Mod,
+            enabled,
+            file_size: 0,
+            time_updated: 0,
+            description: String::new(),
+            in_game_data: false,
+        }
+    }
+
+    #[test]
+    fn sort_enabled_first_preserves_relative_order() {
+        let mut mods = vec![
+            dummy_mod("a", false),
+            dummy_mod("b", true),
+            dummy_mod("c", false),
+            dummy_mod("d", true),
+        ];
+        sort_enabled_first(&mut mods);
+        let ids: Vec<&str> = mods.iter().map(|m| m.steam_id.as_str()).collect();
+        assert_eq!(ids, vec!["b", "d", "a", "c"]);
+    }
 }

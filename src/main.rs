@@ -1,15 +1,18 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod crash;
 mod launcher;
 mod mods;
 mod steam;
 mod updater;
 mod uploader;
 
+use crash::{analyze_crashes, CrashReport, LiveExitInfo, Severity};
+
 use eframe::egui;
 use mods::{
-    apply_remote_metadata, discover_workshop_mods, extract_legacy_mod, save_state, PackType,
-    WorkshopMod,
+    apply_remote_metadata, discover_workshop_mods, extract_legacy_mod, save_state,
+    sort_enabled_first, PackType, WorkshopMod,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -28,6 +31,7 @@ use uploader::{
 enum ActiveTab {
     Mods,
     Upload,
+    CrashTracer,
     PatchNotes,
 }
 
@@ -87,6 +91,14 @@ struct BetterRuncherApp {
     update_rx: Option<Receiver<Result<Option<ReleaseInfo>, String>>>,
     available_update: Option<ReleaseInfo>,
     update_checking: bool,
+
+    // Crash tracer state
+    game_running: bool,
+    game_exit_rx: Option<Receiver<LiveExitInfo>>,
+    last_live_exit: Option<LiveExitInfo>,
+    crash_report: Option<CrashReport>,
+    crash_rx: Option<Receiver<CrashReport>>,
+    crash_scanning: bool,
 }
 
 impl BetterRuncherApp {
@@ -131,6 +143,12 @@ impl BetterRuncherApp {
             update_rx: None,
             available_update: None,
             update_checking: false,
+            game_running: false,
+            game_exit_rx: None,
+            last_live_exit: None,
+            crash_report: None,
+            crash_rx: None,
+            crash_scanning: false,
         };
 
         app.spawn_metadata_fetch(missing_ids, cc.egui_ctx.clone());
@@ -173,7 +191,7 @@ impl BetterRuncherApp {
         self.spawn_metadata_fetch(missing_ids, ctx.clone());
     }
 
-    fn poll_background(&mut self) {
+    fn poll_background(&mut self, ctx: &egui::Context) {
         if let Some(rx) = &self.meta_rx {
             if let Ok(result) = rx.try_recv() {
                 self.meta_rx = None;
@@ -257,6 +275,82 @@ impl BetterRuncherApp {
                 }
             }
         }
+
+        if let Some(rx) = &self.game_exit_rx {
+            if let Ok(exit_info) = rx.try_recv() {
+                self.game_exit_rx = None;
+                self.game_running = false;
+                let crashed = exit_info.exit_code.is_some_and(|c| c != 0);
+                let code_str = exit_info
+                    .exit_code
+                    .map(|c| format!("0x{:08X}", c as u32))
+                    .unwrap_or_else(|| "unknown".to_string());
+                self.last_live_exit = Some(exit_info);
+                if crashed {
+                    self.status_msg = format!(
+                        "Shogun 2 exited with error {code_str}. Running Crash Tracer..."
+                    );
+                    self.active_tab = ActiveTab::CrashTracer;
+                    self.start_crash_scan(ctx);
+                } else {
+                    self.status_msg = "Shogun 2 closed normally.".to_string();
+                }
+            }
+        }
+
+        if let Some(rx) = &self.crash_rx {
+            if let Ok(report) = rx.try_recv() {
+                self.crash_rx = None;
+                self.crash_scanning = false;
+                self.status_msg = format!(
+                    "Crash trace complete: {} finding(s), {} pack conflict(s).",
+                    report.findings.len(),
+                    report.pack_conflicts.len()
+                );
+                self.crash_report = Some(report);
+            }
+        }
+    }
+
+    fn spawn_game_watcher(
+        &mut self,
+        mut child: std::process::Child,
+        launched_vanilla: bool,
+        ctx: &egui::Context,
+    ) {
+        let (tx, rx) = mpsc::channel();
+        self.game_exit_rx = Some(rx);
+        self.game_running = true;
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let start = Instant::now();
+            let exit_code = child.wait().ok().and_then(|s| s.code());
+            let _ = tx.send(LiveExitInfo {
+                exit_code,
+                elapsed_secs: start.elapsed().as_secs_f64(),
+                launched_vanilla,
+            });
+            ctx.request_repaint();
+        });
+    }
+
+    fn start_crash_scan(&mut self, ctx: &egui::Context) {
+        if self.crash_scanning {
+            return;
+        }
+        self.crash_scanning = true;
+        self.status_msg = "Tracing crashes, logs, and mod pack conflicts...".to_string();
+        let mods = self.mods.clone();
+        let game_dir = self.steam_paths.game_dir.clone();
+        let live_exit = self.last_live_exit.clone();
+        let (tx, rx) = mpsc::channel();
+        self.crash_rx = Some(rx);
+        let ctx = ctx.clone();
+        std::thread::spawn(move || {
+            let report = analyze_crashes(&mods, game_dir.as_deref(), live_exit.as_ref());
+            let _ = tx.send(report);
+            ctx.request_repaint();
+        });
     }
 
     fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
@@ -277,21 +371,26 @@ impl BetterRuncherApp {
         });
     }
 
-    fn launch_vanilla(&mut self) {
+    fn launch_vanilla(&mut self, ctx: &egui::Context) {
         let _ = save_state(&self.mods);
         match launcher::prepare_vanilla_launch(self.steam_paths.game_dir.as_deref()) {
-            Ok(parked) => {
-                if let Err(e) = launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
-                    self.status_msg = e;
-                } else if parked > 0 {
-                    self.status_msg = format!(
-                        "Launched Vanilla Shogun 2 (parked {parked} Movie packs; modlist preserved)."
-                    );
-                } else {
-                    self.status_msg =
-                        "Launched Vanilla Shogun 2 (modlist preserved in state.json).".to_string();
+            Ok(parked) => match launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
+                Ok(child) => {
+                    self.spawn_game_watcher(child, true, ctx);
+                    if parked > 0 {
+                        self.status_msg = format!(
+                            "Launched Vanilla Shogun 2 (parked {parked} Movie packs; modlist preserved)."
+                        );
+                    } else {
+                        self.status_msg =
+                            "Launched Vanilla Shogun 2 (modlist preserved in state.json)."
+                                .to_string();
+                    }
                 }
-            }
+                Err(e) => {
+                    self.status_msg = e;
+                }
+            },
             Err(e) => {
                 self.status_msg = format!("Vanilla launch error: {e}");
             }
@@ -353,12 +452,17 @@ impl BetterRuncherApp {
         }
     }
 
-    fn launch_game(&mut self) {
+    fn launch_game(&mut self, ctx: &egui::Context) {
         self.save_all();
-        if let Err(e) = launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
-            self.status_msg = e;
-        } else {
-            self.status_msg = "Launched shogun2.exe directly (bypassing CA mod menu).".to_string();
+        match launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
+            Ok(child) => {
+                self.spawn_game_watcher(child, false, ctx);
+                self.status_msg =
+                    "Launched shogun2.exe directly (monitoring for crashes).".to_string();
+            }
+            Err(e) => {
+                self.status_msg = e;
+            }
         }
     }
 
@@ -367,7 +471,11 @@ impl BetterRuncherApp {
         if target < 0 || target >= self.mods.len() as isize {
             return;
         }
-        self.mods.swap(index, target as usize);
+        let target = target as usize;
+        if self.mods[index].enabled != self.mods[target].enabled {
+            return;
+        }
+        self.mods.swap(index, target);
         self.dirty = true;
     }
 
@@ -549,6 +657,7 @@ impl BetterRuncherApp {
 
             let needle = self.search.trim().to_ascii_lowercase();
             let mut move_action: Option<(usize, isize)> = None;
+            let mut resort_enabled = false;
             let mut enabled_order = 0usize;
 
             let order_nums: Vec<Option<usize>> = self
@@ -601,6 +710,7 @@ impl BetterRuncherApp {
 
                             if ui.checkbox(&mut self.mods[idx].enabled, "").changed() {
                                 self.dirty = true;
+                                resort_enabled = true;
                             }
 
                             let title_text = if self.mods[idx].enabled {
@@ -616,10 +726,21 @@ impl BetterRuncherApp {
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
                                 |ui| {
-                                    if ui.small_button("▼").clicked() {
+                                    let can_move_down = idx + 1 < self.mods.len()
+                                        && self.mods[idx].enabled == self.mods[idx + 1].enabled;
+                                    let can_move_up = idx > 0
+                                        && self.mods[idx].enabled == self.mods[idx - 1].enabled;
+
+                                    if ui
+                                        .add_enabled(can_move_down, egui::Button::new("▼").small())
+                                        .clicked()
+                                    {
                                         move_action = Some((idx, 1));
                                     }
-                                    if ui.small_button("▲").clicked() {
+                                    if ui
+                                        .add_enabled(can_move_up, egui::Button::new("▲").small())
+                                        .clicked()
+                                    {
                                         move_action = Some((idx, -1));
                                     }
 
@@ -650,6 +771,9 @@ impl BetterRuncherApp {
                     }
                 });
 
+            if resort_enabled {
+                sort_enabled_first(&mut self.mods);
+            }
             if let Some((idx, delta)) = move_action {
                 self.move_mod(idx, delta);
             }
@@ -1041,11 +1165,208 @@ impl BetterRuncherApp {
             });
         });
     }
+
+    fn render_crash_tracer_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.horizontal(|ui| {
+                ui.heading("Crash Tracer & Mod Conflict Diagnostics");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let scan_btn = egui::Button::new(
+                        egui::RichText::new("  🔍 Run Crash Trace  ")
+                            .strong()
+                            .color(egui::Color32::WHITE),
+                    )
+                    .fill(egui::Color32::from_rgb(44, 108, 176));
+                    if ui.add_enabled(!self.crash_scanning, scan_btn).clicked() {
+                        self.start_crash_scan(ctx);
+                    }
+
+                    let logs_dir = crash::shogun2_appdata_dir().join("logs");
+                    if logs_dir.is_dir() && ui.button("Open Logs Folder").clicked() {
+                        launcher::open_in_explorer(&logs_dir);
+                    }
+                    let crash_dir = crash::shogun2_appdata_dir().join("crash_report");
+                    if crash_dir.is_dir() && ui.button("Open Crash Dumps").clicked() {
+                        launcher::open_in_explorer(&crash_dir);
+                    }
+                });
+            });
+            ui.label(
+                egui::RichText::new(
+                    "Monitors Shogun 2 exits, inspects Windows Event Log crash reports, .mdmp dumps, Shogun 2 logs, and overlapping .pack mod files.",
+                )
+                .weak(),
+            );
+            ui.separator();
+
+            if self.crash_scanning {
+                ui.horizontal(|ui| {
+                    ui.spinner();
+                    ui.label("Analyzing crash logs, Windows Event Viewer, and active .pack files...");
+                });
+                return;
+            }
+
+            let Some(report) = &self.crash_report else {
+                ui.add_space(16.0);
+                ui.vertical_centered(|ui| {
+                    ui.label("Click 'Run Crash Trace' to scan for recent Shogun 2 crashes, mod conflicts, and possible solutions.");
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(
+                            "Tip: Launching Shogun 2 from Better Runcher also monitors shogun2.exe and opens this tracer automatically if the game crashes.",
+                        )
+                        .small()
+                        .weak(),
+                    );
+                });
+                return;
+            };
+
+            egui::ScrollArea::vertical().show(ui, |ui| {
+                ui.label(egui::RichText::new("Diagnosis & Possible Solutions").heading().strong());
+                ui.add_space(4.0);
+                for finding in &report.findings {
+                    let (border_col, badge_col) = match finding.severity {
+                        Severity::Critical => (
+                            egui::Color32::from_rgb(130, 42, 42),
+                            egui::Color32::LIGHT_RED,
+                        ),
+                        Severity::Warning => (
+                            egui::Color32::from_rgb(130, 100, 38),
+                            egui::Color32::KHAKI,
+                        ),
+                        Severity::Info => (
+                            egui::Color32::from_rgb(48, 82, 118),
+                            egui::Color32::LIGHT_BLUE,
+                        ),
+                    };
+                    egui::Frame::group(ui.style())
+                        .stroke(egui::Stroke::new(1.0, border_col))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    egui::RichText::new(format!("[{}]", finding.severity.label()))
+                                        .strong()
+                                        .color(badge_col),
+                                );
+                                ui.label(egui::RichText::new(&finding.title).strong());
+                            });
+                            if !finding.details.is_empty() {
+                                ui.add_space(2.0);
+                                ui.label(&finding.details);
+                            }
+                            if !finding.solutions.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(egui::RichText::new("Possible Solutions:").small().strong());
+                                for sol in &finding.solutions {
+                                    ui.label(format!("  • {sol}"));
+                                }
+                            }
+                        });
+                    ui.add_space(6.0);
+                }
+
+                if !report.pack_conflicts.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Active Mod Pack Conflicts ({})",
+                            report.pack_conflicts.len()
+                        ))
+                        .heading()
+                        .strong(),
+                    );
+                    ui.add_space(4.0);
+                    for conflict in &report.pack_conflicts {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{}  ⚔  {}  ({} overlapping file(s))",
+                                    conflict.pack_a,
+                                    conflict.pack_b,
+                                    conflict.overlapping_paths.len()
+                                ))
+                                .strong(),
+                            );
+                            for p in conflict.overlapping_paths.iter().take(8) {
+                                ui.label(egui::RichText::new(format!("  • {p}")).small().weak());
+                            }
+                            if conflict.overlapping_paths.len() > 8 {
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "  ... and {} more",
+                                        conflict.overlapping_paths.len() - 8
+                                    ))
+                                    .small()
+                                    .weak(),
+                                );
+                            }
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+
+                if !report.recent_events.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Recent Crash Events").heading().strong());
+                    ui.add_space(4.0);
+                    for ev in &report.recent_events {
+                        egui::Frame::group(ui.style()).show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(egui::RichText::new(&ev.source).strong());
+                                ui.label(egui::RichText::new(&ev.timestamp).weak());
+                                if let Some(code) = &ev.exit_code {
+                                    ui.label(
+                                        egui::RichText::new(format!("Code: {code}"))
+                                            .color(egui::Color32::LIGHT_RED),
+                                    );
+                                }
+                                if let Some(module) = &ev.faulting_module {
+                                    ui.label(
+                                        egui::RichText::new(format!("Module: {module}"))
+                                            .color(egui::Color32::KHAKI),
+                                    );
+                                }
+                            });
+                            ui.label(egui::RichText::new(&ev.summary).small().weak());
+                        });
+                        ui.add_space(4.0);
+                    }
+                }
+
+                if !report.dump_files.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Crash Dump Files (.mdmp)").heading().strong());
+                    for d in &report.dump_files {
+                        ui.label(egui::RichText::new(d.to_string_lossy()).small().weak());
+                    }
+                }
+
+                if !report.log_snippets.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(egui::RichText::new("Shogun 2 Log Files").heading().strong());
+                    for (name, snippet) in &report.log_snippets {
+                        egui::CollapsingHeader::new(name)
+                            .default_open(name.eq_ignore_ascii_case("modified.log"))
+                            .show(ui, |ui| {
+                                ui.add(
+                                    egui::TextEdit::multiline(&mut snippet.as_str())
+                                        .font(egui::TextStyle::Monospace)
+                                        .desired_width(f32::INFINITY),
+                                );
+                            });
+                    }
+                }
+            });
+        });
+    }
 }
 
 impl eframe::App for BetterRuncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_background();
+        self.poll_background(ctx);
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -1057,12 +1378,12 @@ impl eframe::App for BetterRuncherApp {
                 )
                 .fill(egui::Color32::from_rgb(38, 128, 68));
                 if ui.add(launch_btn).clicked() {
-                    self.launch_game();
+                    self.launch_game(ctx);
                 }
 
                 let vanilla_btn = egui::Button::new("Launch Vanilla (MP)");
                 if ui.add(vanilla_btn).clicked() {
-                    self.launch_vanilla();
+                    self.launch_vanilla(ctx);
                 }
 
                 ui.separator();
@@ -1078,6 +1399,15 @@ impl eframe::App for BetterRuncherApp {
                     .clicked()
                 {
                     self.active_tab = ActiveTab::Upload;
+                }
+                if ui
+                    .selectable_label(self.active_tab == ActiveTab::CrashTracer, "Crash Tracer")
+                    .clicked()
+                {
+                    self.active_tab = ActiveTab::CrashTracer;
+                    if self.crash_report.is_none() && !self.crash_scanning {
+                        self.start_crash_scan(ctx);
+                    }
                 }
                 if ui
                     .selectable_label(self.active_tab == ActiveTab::PatchNotes, "Patch Notes")
@@ -1183,8 +1513,20 @@ impl eframe::App for BetterRuncherApp {
         egui::TopBottomPanel::bottom("status_bar").show(ctx, |ui| {
             ui.horizontal(|ui| {
                 ui.label(&self.status_msg);
-                if self.meta_rx.is_some() || self.upload_busy || self.update_checking {
+                if self.meta_rx.is_some()
+                    || self.upload_busy
+                    || self.update_checking
+                    || self.crash_scanning
+                {
                     ui.spinner();
+                }
+                if self.game_running {
+                    ui.separator();
+                    ui.label(
+                        egui::RichText::new("● Shogun 2 running (monitoring)")
+                            .small()
+                            .color(egui::Color32::LIGHT_GREEN),
+                    );
                 }
             });
         });
@@ -1192,6 +1534,7 @@ impl eframe::App for BetterRuncherApp {
         match self.active_tab {
             ActiveTab::Mods => self.render_mods_ui(ctx),
             ActiveTab::Upload => self.render_upload_ui(ctx),
+            ActiveTab::CrashTracer => self.render_crash_tracer_ui(ctx),
             ActiveTab::PatchNotes => self.render_patch_notes_ui(ctx),
         }
     }
