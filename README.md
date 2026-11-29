@@ -12,7 +12,7 @@ Built as a focused alternative to heavier multi-game launchers: starts in millis
 
 No fluff, just download and run:
 
-1. Download the latest `better-runcher.exe` from the [**Releases page**](https://github.com/ghostySRC/better-runcher/releases/latest).
+1. Download the latest `better-runcher-v*-windows-x64.zip` from the [**Releases page**](https://github.com/ghostySRC/better-runcher/releases/latest) and extract `better-runcher.exe`.
 2. Run `better-runcher.exe` (portable—place it anywhere).
 3. It automatically detects your Steam library, Shogun 2 install, and Workshop mods. If you already use Runcher, your mod names, load order, and enabled mods are imported on first launch.
 

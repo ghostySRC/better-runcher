@@ -1,6 +1,6 @@
 use serde::Deserialize;
 use std::fs;
-use std::io::Read;
+use std::io::{Cursor, Read};
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -68,9 +68,14 @@ pub fn check_for_updates() -> Result<Option<ReleaseInfo>, String> {
 
     let download_url = resp.assets.and_then(|assets| {
         assets
-            .into_iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-            .map(|a| a.browser_download_url)
+            .iter()
+            .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
+            .or_else(|| {
+                assets
+                    .iter()
+                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
+            })
+            .map(|a| a.browser_download_url.clone())
     });
 
     Ok(Some(ReleaseInfo {
@@ -102,8 +107,46 @@ pub enum UpdateProgress {
     Finished(Result<PathBuf, String>),
 }
 
-/// Download the new release `.exe` with progress callbacks, swap it with the running binary,
-/// and return the path to relaunch.
+fn extract_exe_bytes(downloaded: Vec<u8>) -> Result<Vec<u8>, String> {
+    let exe_bytes = if downloaded.starts_with(b"PK\x03\x04") {
+        let mut archive = zip::ZipArchive::new(Cursor::new(downloaded))
+            .map_err(|e| format!("Failed to open update zip archive: {e}"))?;
+        let mut target_index = None;
+        for i in 0..archive.len() {
+            let file = archive
+                .by_index(i)
+                .map_err(|e| format!("Failed reading zip entry: {e}"))?;
+            let name = file.name().to_ascii_lowercase();
+            if name.ends_with("better-runcher.exe") {
+                target_index = Some(i);
+                break;
+            }
+            if target_index.is_none() && name.ends_with(".exe") {
+                target_index = Some(i);
+            }
+        }
+        let idx = target_index
+            .ok_or_else(|| "Update zip archive does not contain a Windows executable.".to_string())?;
+        let mut exe_file = archive
+            .by_index(idx)
+            .map_err(|e| format!("Failed to extract executable from zip: {e}"))?;
+        let mut out = Vec::with_capacity(exe_file.size() as usize);
+        exe_file
+            .read_to_end(&mut out)
+            .map_err(|e| format!("Failed reading executable from zip: {e}"))?;
+        out
+    } else {
+        downloaded
+    };
+
+    if exe_bytes.len() < 100 * 1024 || &exe_bytes[0..2] != b"MZ" {
+        return Err("Downloaded file is not a valid Windows executable.".to_string());
+    }
+    Ok(exe_bytes)
+}
+
+/// Download the new release `.zip` or `.exe` with progress callbacks, swap it with the running
+/// binary, and return the path to relaunch.
 pub fn download_and_apply_update_with_progress(
     download_url: &str,
     mut on_progress: impl FnMut(UpdateProgress),
@@ -145,13 +188,11 @@ pub fn download_and_apply_update_with_progress(
         on_progress(UpdateProgress::Downloading { downloaded, total });
     }
 
-    if bytes.len() < 100 * 1024 || &bytes[0..2] != b"MZ" {
-        return Err("Downloaded file is not a valid Windows executable.".to_string());
-    }
-
     on_progress(UpdateProgress::Installing);
 
-    fs::write(&staged_exe, &bytes)
+    let exe_bytes = extract_exe_bytes(bytes)?;
+
+    fs::write(&staged_exe, &exe_bytes)
         .map_err(|e| format!("Failed to write staged update: {e}"))?;
 
     if old_exe.exists() {
@@ -242,6 +283,7 @@ pub const PATCH_NOTES: &[PatchNoteEntry] = &[
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     #[test]
     fn semver_comparison_works() {
@@ -249,5 +291,27 @@ mod tests {
         assert!(is_newer_version("v1.0.0", "0.3.0"));
         assert!(!is_newer_version("v0.3.0", "0.3.0"));
         assert!(!is_newer_version("v0.2.9", "0.3.0"));
+    }
+
+    #[test]
+    fn extract_exe_bytes_supports_raw_and_zip() {
+        let mut fake_exe = vec![0u8; 128 * 1024];
+        fake_exe[0] = b'M';
+        fake_exe[1] = b'Z';
+
+        assert_eq!(extract_exe_bytes(fake_exe.clone()).unwrap().len(), fake_exe.len());
+
+        let mut zip_buf = Cursor::new(Vec::new());
+        {
+            let mut writer = zip::ZipWriter::new(&mut zip_buf);
+            let options = zip::write::SimpleFileOptions::default();
+            writer.start_file("better-runcher.exe", options).unwrap();
+            writer.write_all(&fake_exe).unwrap();
+            writer.finish().unwrap();
+        }
+        let extracted = extract_exe_bytes(zip_buf.into_inner()).unwrap();
+        assert_eq!(extracted, fake_exe);
+
+        assert!(extract_exe_bytes(b"not an exe".to_vec()).is_err());
     }
 }
