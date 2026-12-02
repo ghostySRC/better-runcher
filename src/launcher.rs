@@ -1,7 +1,4 @@
-use crate::mods::{
-    extract_raw_map_archive, find_legacy_bin, map_folder_name, read_legacy_payload, read_pack_type,
-    shogun2_maps_dir, PackType, WorkshopMod, VANILLA_PACKS,
-};
+use crate::mods::{read_pack_type, PackType, WorkshopMod, VANILLA_PACKS};
 use crate::steam::SHOGUN2_APP_ID;
 use std::collections::HashSet;
 use std::fs;
@@ -26,45 +23,24 @@ fn managed_packs_path() -> PathBuf {
     appdata.join("BetterRuncher").join("managed_packs.json")
 }
 
-fn managed_maps_path() -> PathBuf {
-    let appdata = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."));
-    appdata.join("BetterRuncher").join("managed_maps.json")
-}
-
-fn load_managed_set(path: &Path) -> HashSet<String> {
-    let Ok(content) = fs::read_to_string(path) else {
+fn load_managed_packs() -> HashSet<String> {
+    let Ok(content) = fs::read_to_string(managed_packs_path()) else {
         return HashSet::new();
     };
     serde_json::from_str(&content).unwrap_or_default()
 }
 
-fn save_managed_set(path: &Path, items: &HashSet<String>) {
+fn save_managed_packs(packs: &HashSet<String>) {
+    let path = managed_packs_path();
     if let Some(parent) = path.parent() {
         let _ = fs::create_dir_all(parent);
     }
-    if let Ok(json) = serde_json::to_string_pretty(items) {
+    if let Ok(json) = serde_json::to_string_pretty(packs) {
         let _ = fs::write(path, json);
     }
 }
 
-fn load_managed_packs() -> HashSet<String> {
-    load_managed_set(&managed_packs_path())
-}
-
-fn save_managed_packs(packs: &HashSet<String>) {
-    save_managed_set(&managed_packs_path(), packs);
-}
-
 pub fn build_user_script(mods: &[WorkshopMod]) -> (String, usize, usize) {
-    build_user_script_with_maps(mods, &HashSet::new())
-}
-
-fn build_user_script_with_maps(
-    mods: &[WorkshopMod],
-    native_map_ids: &HashSet<String>,
-) -> (String, usize, usize) {
     let mut lines = Vec::new();
     lines.push("-- Better Runcher (Total War: SHOGUN 2)".to_string());
 
@@ -72,10 +48,6 @@ fn build_user_script_with_maps(
     let mut skipped_legacy = 0usize;
 
     for m in mods.iter().filter(|m| m.enabled) {
-        if native_map_ids.contains(&m.steam_id) {
-            active_count += 1;
-            continue;
-        }
         if m.pack_path.is_none() {
             skipped_legacy += 1;
             continue;
@@ -178,57 +150,10 @@ pub fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
     bytes
 }
 
-/// Extract enabled legacy raw map archives into `%APPDATA%/The Creative Assembly/Shogun2/maps/<name>/`
-/// so Shogun 2 loads them natively in Custom Battle, and remove disabled ones.
-/// Returns the `steam_id`s of mods handled as native maps.
-fn sync_legacy_maps_to_appdata(mods: &[WorkshopMod]) -> HashSet<String> {
-    let maps_root = shogun2_maps_dir();
-    let maps_manifest = managed_maps_path();
-    let prev_managed = load_managed_set(&maps_manifest);
-    let mut next_managed = HashSet::new();
-    let mut native_map_ids = HashSet::new();
-
-    for m in mods.iter().filter(|m| m.enabled && m.is_legacy) {
-        let Some(legacy_bin) = find_legacy_bin(&m.workshop_dir) else {
-            continue;
-        };
-        let Ok(payload) = read_legacy_payload(&legacy_bin) else {
-            continue;
-        };
-        if payload.starts_with(b"PFH") {
-            continue;
-        }
-
-        let folder = map_folder_name(m);
-        let dst_dir = maps_root.join(&folder);
-        let already_extracted = dst_dir.is_dir()
-            && fs::read_dir(&dst_dir)
-                .map(|mut d| d.next().is_some())
-                .unwrap_or(false);
-
-        if already_extracted || extract_raw_map_archive(&payload, &dst_dir).is_ok() {
-            next_managed.insert(folder);
-            native_map_ids.insert(m.steam_id.clone());
-        }
-    }
-
-    for old_folder in prev_managed.difference(&next_managed) {
-        let target = maps_root.join(old_folder);
-        if target.is_dir() {
-            let _ = fs::remove_dir_all(target);
-        }
-    }
-
-    save_managed_set(&maps_manifest, &next_managed);
-    native_map_ids
-}
-
 pub fn write_user_script(
     mods: &[WorkshopMod],
     game_dir: Option<&Path>,
 ) -> Result<(PathBuf, usize, usize), String> {
-    let native_map_ids = sync_legacy_maps_to_appdata(mods);
-
     if let Some(dir) = game_dir {
         sync_workshop_packs_to_data(mods, dir)?;
     }
@@ -238,28 +163,16 @@ pub fn write_user_script(
         fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create scripts directory: {e}"))?;
     }
-    let (content, active_count, skipped_legacy) =
-        build_user_script_with_maps(mods, &native_map_ids);
+    let (content, active_count, skipped_legacy) = build_user_script(mods);
     let encoded = encode_utf16le_with_bom(&content);
     fs::write(&path, encoded).map_err(|e| format!("Failed to write user.script.txt: {e}"))?;
     Ok((path, active_count, skipped_legacy))
 }
 
 /// Prepare a clean unmodded launch (preserving saved state.json):
-/// clears user.script.txt, removes managed workshop links, parks any local Movie packs,
-/// and removes managed legacy map folders.
+/// clears user.script.txt, removes managed workshop links, and parks any local Movie packs.
 pub fn prepare_vanilla_launch(game_dir: Option<&Path>) -> Result<usize, String> {
     let mut parked_movies = 0usize;
-
-    let maps_root = shogun2_maps_dir();
-    let maps_manifest = managed_maps_path();
-    for folder in load_managed_set(&maps_manifest) {
-        let target = maps_root.join(&folder);
-        if target.is_dir() {
-            let _ = fs::remove_dir_all(target);
-        }
-    }
-    save_managed_set(&maps_manifest, &HashSet::new());
 
     if let Some(dir) = game_dir {
         let data_dir = dir.join("data");
@@ -394,30 +307,5 @@ mod tests {
     fn utf16le_bom_encoding_matches_shogun2_format() {
         let bytes = encode_utf16le_with_bom("mod \"a.pack\";\r\n");
         assert_eq!(&bytes[0..6], &[0xFF, 0xFE, b'm', 0x00, b'o', 0x00]);
-    }
-
-    #[test]
-    fn build_user_script_with_maps_omits_native_maps_from_script() {
-        let mods = vec![WorkshopMod {
-            steam_id: "843602052".into(),
-            title: "Epic Beach Landing".into(),
-            pack_name: "2017_beach_deployment_test5430.pack".into(),
-            pack_path: Some(PathBuf::from("2017_beach_deployment_test5430.pack")),
-            workshop_dir: PathBuf::from("ws/843602052"),
-            is_legacy: true,
-            pack_type: PackType::Mod,
-            enabled: true,
-            file_size: 100,
-            time_updated: 0,
-            description: String::new(),
-            in_game_data: true,
-        }];
-        let mut native_maps = HashSet::new();
-        native_maps.insert("843602052".to_string());
-
-        let (script, active, skipped) = build_user_script_with_maps(&mods, &native_maps);
-        assert_eq!(active, 1);
-        assert_eq!(skipped, 0);
-        assert!(!script.contains("2017_beach_deployment_test5430.pack"));
     }
 }
