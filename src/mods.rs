@@ -546,11 +546,22 @@ fn sanitize_filename(name: &str) -> String {
     }
 }
 
-/// Extract a legacy `*_legacy.bin` Workshop item into `<game_dir>/data/` (for PFH packs)
-/// or `%APPDATA%/The Creative Assembly/Shogun2/maps/<name>/` (for raw map archives).
-pub fn extract_legacy_mod(m: &mut WorkshopMod, game_dir: Option<&Path>) -> Result<String, String> {
-    let legacy_file = fs::read_dir(&m.workshop_dir)
-        .map_err(|e| format!("Cannot read workshop dir: {e}"))?
+pub fn shogun2_maps_dir() -> PathBuf {
+    std::env::var_os("APPDATA")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."))
+        .join("The Creative Assembly")
+        .join("Shogun2")
+        .join("maps")
+}
+
+pub fn map_folder_name(m: &WorkshopMod) -> String {
+    sanitize_filename(&m.title)
+}
+
+pub fn find_legacy_bin(workshop_dir: &Path) -> Option<PathBuf> {
+    fs::read_dir(workshop_dir)
+        .ok()?
         .flatten()
         .map(|e| e.path())
         .find(|p| {
@@ -563,65 +574,55 @@ pub fn extract_legacy_mod(m: &mut WorkshopMod, game_dir: Option<&Path>) -> Resul
                     })
                     .unwrap_or(false)
         })
-        .ok_or_else(|| "No _legacy.bin file found in workshop folder.".to_string())?;
+}
 
-    let raw = fs::read(&legacy_file).map_err(|e| format!("Failed to read legacy.bin: {e}"))?;
-    let payload = if raw.starts_with(b"PFH") {
-        raw
+pub fn read_legacy_payload(legacy_bin: &Path) -> Result<Vec<u8>, String> {
+    let raw = fs::read(legacy_bin).map_err(|e| format!("Failed to read legacy.bin: {e}"))?;
+    if raw.starts_with(b"PFH") {
+        Ok(raw)
     } else if raw.len() >= 2 && raw[0] == 0x78 {
         let mut decoder = ZlibDecoder::new(&raw[..]);
         let mut out = Vec::new();
         decoder
             .read_to_end(&mut out)
             .map_err(|e| format!("Zlib decompression failed: {e}"))?;
-        out
+        Ok(out)
     } else {
-        return Err("Unsupported legacy.bin format (neither PFH nor zlib).".to_string());
-    };
-
-    let base_name = sanitize_filename(&m.title);
-    if payload.starts_with(b"PFH") {
-        let dir = game_dir.ok_or_else(|| "Shogun 2 install directory not found.".to_string())?;
-        let data_dir = dir.join("data");
-        fs::create_dir_all(&data_dir).map_err(|e| format!("Failed to access data/: {e}"))?;
-        let pack_name = format!("{base_name}.pack");
-        let dst = data_dir.join(&pack_name);
-        fs::write(&dst, &payload).map_err(|e| format!("Failed to write {}: {e}", dst.display()))?;
-        m.pack_type = read_pack_type(&dst);
-        m.pack_name = pack_name.clone();
-        m.pack_path = Some(dst);
-        m.in_game_data = true;
-        return Ok(format!("Extracted pack to data/{pack_name}"));
+        Err("Unsupported legacy.bin format (neither PFH nor zlib).".to_string())
     }
+}
 
-    // Raw Shogun 2 map archive: repeated [u32 name_chars][utf16le name][u32 data_len][bytes]
-    let maps_dir = std::env::var_os("APPDATA")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from("."))
-        .join("The Creative Assembly")
-        .join("Shogun2")
-        .join("maps")
-        .join(&base_name);
-    fs::create_dir_all(&maps_dir).map_err(|e| format!("Failed to create map dir: {e}"))?;
+/// Extract a raw Shogun 2 map archive:
+/// repeated `[null-terminated UTF-16LE filename][u64 LE data_len][bytes]` (with trailing 4-byte 0x00000000).
+pub fn extract_raw_map_archive(payload: &[u8], maps_dir: &Path) -> Result<usize, String> {
+    fs::create_dir_all(maps_dir).map_err(|e| format!("Failed to create map dir: {e}"))?;
 
     let mut pos = 0usize;
     let mut file_count = 0usize;
-    while pos + 4 <= payload.len() {
-        let name_chars = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
-        let name_bytes = name_chars.saturating_mul(2);
-        if name_chars == 0 || pos + name_bytes + 4 > payload.len() {
+    while pos + 2 <= payload.len() {
+        let mut end = pos;
+        while end + 1 < payload.len() && (payload[end] != 0 || payload[end + 1] != 0) {
+            end += 2;
+        }
+        if end + 2 > payload.len() {
             break;
         }
-        let u16s: Vec<u16> = payload[pos..pos + name_bytes]
+        if end == pos {
+            break;
+        }
+
+        let u16s: Vec<u16> = payload[pos..end]
             .chunks_exact(2)
             .map(|c| u16::from_le_bytes([c[0], c[1]]))
             .collect();
         let rel_name = String::from_utf16_lossy(&u16s);
-        pos += name_bytes;
+        pos = end + 2;
 
-        let data_len = u32::from_le_bytes(payload[pos..pos + 4].try_into().unwrap()) as usize;
-        pos += 4;
+        if pos + 8 > payload.len() {
+            break;
+        }
+        let data_len = u64::from_le_bytes(payload[pos..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
         if pos + data_len > payload.len() {
             break;
         }
@@ -637,6 +638,34 @@ pub fn extract_legacy_mod(m: &mut WorkshopMod, game_dir: Option<&Path>) -> Resul
     if file_count == 0 {
         return Err("Decompressed legacy.bin did not contain a PFH pack or map files.".to_string());
     }
+    Ok(file_count)
+}
+
+/// Extract a legacy `*_legacy.bin` Workshop item into `<game_dir>/data/` (for PFH packs)
+/// or `%APPDATA%/The Creative Assembly/Shogun2/maps/<name>/` (for raw map archives).
+pub fn extract_legacy_mod(m: &mut WorkshopMod, game_dir: Option<&Path>) -> Result<String, String> {
+    let legacy_file = find_legacy_bin(&m.workshop_dir)
+        .ok_or_else(|| "No _legacy.bin file found in workshop folder.".to_string())?;
+
+    let payload = read_legacy_payload(&legacy_file)?;
+    let base_name = map_folder_name(m);
+
+    if payload.starts_with(b"PFH") {
+        let dir = game_dir.ok_or_else(|| "Shogun 2 install directory not found.".to_string())?;
+        let data_dir = dir.join("data");
+        fs::create_dir_all(&data_dir).map_err(|e| format!("Failed to access data/: {e}"))?;
+        let pack_name = format!("{base_name}.pack");
+        let dst = data_dir.join(&pack_name);
+        fs::write(&dst, &payload).map_err(|e| format!("Failed to write {}: {e}", dst.display()))?;
+        m.pack_type = read_pack_type(&dst);
+        m.pack_name = pack_name.clone();
+        m.pack_path = Some(dst);
+        m.in_game_data = true;
+        return Ok(format!("Extracted pack to data/{pack_name}"));
+    }
+
+    let maps_dir = shogun2_maps_dir().join(&base_name);
+    let file_count = extract_raw_map_archive(&payload, &maps_dir)?;
     Ok(format!(
         "Extracted {file_count} map files to Shogun2/maps/{base_name}"
     ))
@@ -694,5 +723,27 @@ mod tests {
         sort_enabled_first(&mut mods);
         let ids: Vec<&str> = mods.iter().map(|m| m.steam_id.as_str()).collect();
         assert_eq!(ids, vec!["b", "d", "a", "c"]);
+    }
+
+    #[test]
+    fn extract_raw_map_archive_parses_null_terminated_utf16_and_u64_len() {
+        let mut payload = Vec::new();
+        for (name, data) in [("map_info.xml", b"<map/>".as_slice()), ("icon.tga", b"\x01\x02\x03".as_slice())] {
+            for unit in name.encode_utf16() {
+                payload.extend_from_slice(&unit.to_le_bytes());
+            }
+            payload.extend_from_slice(&0u16.to_le_bytes());
+            payload.extend_from_slice(&(data.len() as u64).to_le_bytes());
+            payload.extend_from_slice(data);
+        }
+        payload.extend_from_slice(&0u32.to_le_bytes());
+
+        let tmp = std::env::temp_dir().join("better_runcher_test_raw_map");
+        let _ = fs::remove_dir_all(&tmp);
+        let count = extract_raw_map_archive(&payload, &tmp).expect("extract should succeed");
+        assert_eq!(count, 2);
+        assert_eq!(fs::read(tmp.join("map_info.xml")).unwrap(), b"<map/>");
+        assert_eq!(fs::read(tmp.join("icon.tga")).unwrap(), b"\x01\x02\x03");
+        let _ = fs::remove_dir_all(&tmp);
     }
 }
