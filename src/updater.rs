@@ -125,8 +125,9 @@ fn extract_exe_bytes(downloaded: Vec<u8>) -> Result<Vec<u8>, String> {
                 target_index = Some(i);
             }
         }
-        let idx = target_index
-            .ok_or_else(|| "Update zip archive does not contain a Windows executable.".to_string())?;
+        let idx = target_index.ok_or_else(|| {
+            "Update zip archive does not contain a Windows executable.".to_string()
+        })?;
         let mut exe_file = archive
             .by_index(idx)
             .map_err(|e| format!("Failed to extract executable from zip: {e}"))?;
@@ -220,6 +221,35 @@ pub struct PatchNoteEntry {
 
 pub const PATCH_NOTES: &[PatchNoteEntry] = &[
     PatchNoteEntry {
+        version: "v0.4.7",
+        date: "2026-12-17",
+        highlights: &[
+            "Added Settings tab with toggle for automatic update check on startup.",
+            "Added Patch Notes entries for v0.4.4 and v0.4.5.",
+        ],
+    },
+    PatchNoteEntry {
+        version: "v0.4.6",
+        date: "2026-12-17",
+        highlights: &[
+            "Fixed Refresh disabling newly enabled mods by saving pending mod state before reloading.",
+        ],
+    },
+    PatchNoteEntry {
+        version: "v0.4.5",
+        date: "2026-12-02",
+        highlights: &[
+            "Removed Shogun2/maps auto-sync that crashed Empire.Retail.dll on battle type switch.",
+        ],
+    },
+    PatchNoteEntry {
+        version: "v0.4.4",
+        date: "2026-12-02",
+        highlights: &[
+            "Synced legacy raw maps to Shogun2/maps.",
+        ],
+    },
+    PatchNoteEntry {
         version: "v0.4.3",
         date: "2026-11-29",
         highlights: &[
@@ -299,7 +329,10 @@ mod tests {
         fake_exe[0] = b'M';
         fake_exe[1] = b'Z';
 
-        assert_eq!(extract_exe_bytes(fake_exe.clone()).unwrap().len(), fake_exe.len());
+        assert_eq!(
+            extract_exe_bytes(fake_exe.clone()).unwrap().len(),
+            fake_exe.len()
+        );
 
         let mut zip_buf = Cursor::new(Vec::new());
         {

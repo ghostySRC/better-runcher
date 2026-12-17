@@ -106,6 +106,40 @@ pub fn app_state_path() -> PathBuf {
     base.join("BetterRuncher").join("state.json")
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AppSettings {
+    pub auto_check_updates: bool,
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            auto_check_updates: true,
+        }
+    }
+}
+
+fn settings_path() -> PathBuf {
+    app_state_path().with_file_name("settings.json")
+}
+
+pub fn load_settings() -> AppSettings {
+    fs::read_to_string(settings_path())
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_settings(settings: &AppSettings) -> Result<(), String> {
+    let path = settings_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| format!("Failed to create config dir: {e}"))?;
+    }
+    let json =
+        serde_json::to_string_pretty(settings).map_err(|e| format!("Serialize error: {e}"))?;
+    fs::write(&path, json).map_err(|e| format!("Failed to write settings: {e}"))
+}
+
 pub fn load_saved_state() -> Option<SavedState> {
     let path = app_state_path();
     let content = fs::read_to_string(path).ok()?;
@@ -728,7 +762,10 @@ mod tests {
     #[test]
     fn extract_raw_map_archive_parses_null_terminated_utf16_and_u64_len() {
         let mut payload = Vec::new();
-        for (name, data) in [("map_info.xml", b"<map/>".as_slice()), ("icon.tga", b"\x01\x02\x03".as_slice())] {
+        for (name, data) in [
+            ("map_info.xml", b"<map/>".as_slice()),
+            ("icon.tga", b"\x01\x02\x03".as_slice()),
+        ] {
             for unit in name.encode_utf16() {
                 payload.extend_from_slice(&unit.to_le_bytes());
             }

@@ -11,8 +11,8 @@ use crash::{analyze_crashes, CrashReport, LiveExitInfo, Severity};
 
 use eframe::egui;
 use mods::{
-    apply_remote_metadata, discover_workshop_mods, extract_legacy_mod, save_state,
-    sort_enabled_first, PackType, WorkshopMod,
+    apply_remote_metadata, discover_workshop_mods, extract_legacy_mod, load_settings,
+    save_settings, save_state, sort_enabled_first, AppSettings, PackType, WorkshopMod,
 };
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver};
@@ -34,6 +34,7 @@ enum ActiveTab {
     Upload,
     CrashTracer,
     PatchNotes,
+    Settings,
 }
 
 enum UploadWorkerMsg {
@@ -79,6 +80,7 @@ struct BetterRuncherApp {
     show_script_preview: bool,
     meta_rx: Option<Receiver<Result<Vec<RemoteWorkshopMeta>, String>>>,
     dirty: bool,
+    settings: AppSettings,
 
     // Uploader state
     upload_cfg: UploadConfig,
@@ -140,6 +142,7 @@ impl BetterRuncherApp {
             show_script_preview: false,
             meta_rx: None,
             dirty: false,
+            settings: load_settings(),
             upload_cfg,
             selected_preset_idx: 0,
             local_packs,
@@ -162,7 +165,9 @@ impl BetterRuncherApp {
         };
 
         app.spawn_metadata_fetch(missing_ids, cc.egui_ctx.clone());
-        app.start_update_check(&cc.egui_ctx, true);
+        if app.settings.auto_check_updates {
+            app.start_update_check(&cc.egui_ctx, true);
+        }
         app
     }
 
@@ -1216,6 +1221,25 @@ impl BetterRuncherApp {
         });
     }
 
+    fn render_settings_ui(&mut self, ctx: &egui::Context) {
+        egui::CentralPanel::default().show(ctx, |ui| {
+            ui.add_space(4.0);
+            ui.heading("Settings");
+            ui.separator();
+            if ui
+                .checkbox(
+                    &mut self.settings.auto_check_updates,
+                    "Check for updates automatically when Better Runcher opens",
+                )
+                .changed()
+            {
+                if let Err(e) = save_settings(&self.settings) {
+                    self.status_msg = format!("Settings save error: {e}");
+                }
+            }
+        });
+    }
+
     fn render_patch_notes_ui(&mut self, ctx: &egui::Context) {
         egui::CentralPanel::default().show(ctx, |ui| {
             ui.add_space(4.0);
@@ -1550,6 +1574,12 @@ impl eframe::App for BetterRuncherApp {
                 {
                     self.active_tab = ActiveTab::PatchNotes;
                 }
+                if ui
+                    .selectable_label(self.active_tab == ActiveTab::Settings, "Settings")
+                    .clicked()
+                {
+                    self.active_tab = ActiveTab::Settings;
+                }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.label(egui::RichText::new(format!("v{APP_VERSION}")).weak());
@@ -1686,6 +1716,7 @@ impl eframe::App for BetterRuncherApp {
             ActiveTab::Upload => self.render_upload_ui(ctx),
             ActiveTab::CrashTracer => self.render_crash_tracer_ui(ctx),
             ActiveTab::PatchNotes => self.render_patch_notes_ui(ctx),
+            ActiveTab::Settings => self.render_settings_ui(ctx),
         }
     }
 }
