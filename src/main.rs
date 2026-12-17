@@ -181,6 +181,9 @@ impl BetterRuncherApp {
 
     fn refresh(&mut self, ctx: &egui::Context) {
         let start = Instant::now();
+        if self.dirty {
+            let _ = save_state(&self.mods);
+        }
         self.steam_paths = discover_steam_paths();
         let (mods, missing_ids) = discover_workshop_mods(&self.steam_paths);
         self.mods = mods;
@@ -297,9 +300,8 @@ impl BetterRuncherApp {
                     .unwrap_or_else(|| "unknown".to_string());
                 self.last_live_exit = Some(exit_info);
                 if crashed {
-                    self.status_msg = format!(
-                        "Shogun 2 exited with error {code_str}. Running Crash Tracer..."
-                    );
+                    self.status_msg =
+                        format!("Shogun 2 exited with error {code_str}. Running Crash Tracer...");
                     self.active_tab = ActiveTab::CrashTracer;
                     self.start_crash_scan(ctx);
                 } else {
