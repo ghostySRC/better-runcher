@@ -31,9 +31,14 @@ No fluff, just download and run:
 - **Shogun 2 Only, Workshop First** — Automatically locates your Steam library, `appworkshop_34330.acf`, and `workshop\content\34330\` via the Windows Registry.
 - **Instant Startup** — Reads only the 8-byte `PFH` header per `.pack` file to classify `Mod` vs `Movie` packs, and syncs missing Workshop titles/descriptions in the background via the Steam Web API.
 - **Direct Game Launch** — Syncs enabled Workshop `.pack` files into `data/` (via hardlink/copy), writes `%APPDATA%\The Creative Assembly\Shogun2\scripts\user.script.txt`, and launches `shogun2.exe` directly with `SteamAppId=34330`.
-- **Load Order & Filtering** — Enabled mods are pinned to the top while preserving load order; search by name, `.pack` filename, or Workshop ID; reorder load order with `▲`/`▼`; inspect mod metadata and live `user.script.txt` output.
+- **Load Order & Filtering** — Enabled mods are pinned to the top while preserving load order; search by name, `.pack` filename, or Workshop ID; reorder by dragging or with the arrow buttons; Ctrl/Shift-click to change several mods at once; view thumbnails, descriptions, update dates and live `user.script.txt` output.
+- **Profiles & Load-Order Codes (v0.5.0)** — Save named mod sets, and copy or paste a short code to share a load order, with links to any missing Workshop mods.
+- **Conflicts Tab (v0.5.0)** — Lists enabled packs that contain the same files.
+- **Crash Finder (v0.5.0)** — Narrows down a crashing mod by testing half of your mods at a time.
+- **Save Backups (v0.5.0)** — Copies saves and preferences to `%APPDATA%\BetterRuncher\backups` before each launch, keeping the last 10. Restore by copying the files back.
+- **Movie Pack Safety (v0.5.0)** — Unticked Movie packs are moved to `data\_disabled_movies`; packs that would be overwritten are first backed up to `data\_replaced_packs`.
 - **Crash Tracer & Pack Conflict Scanner (v0.4.0)** — Monitors `shogun2.exe` exits, queries Windows Event Log crash reports, decodes NTSTATUS exit codes & faulting modules, inspects Shogun 2 logs and `.mdmp` dumps, and scans enabled `.pack` file tables for overlapping `db/`, `startpos.esf`, and `script/` conflicts with load-order solutions.
-- **In-App Auto-Updater & Patch Notes (v0.4.3)** — Automatically checks GitHub Releases on startup, downloads updates with a live progress bar, swaps the executable in-place, and restarts Better Runcher automatically.
+- **In-App Auto-Updater & Patch Notes (v0.4.3)** — Automatically checks GitHub Releases on startup, downloads updates with a live progress bar, swaps the executable in-place, and restarts Better Runcher automatically. Downloads are checked against GitHub's SHA-256 checksum (v0.5.0).
 - **Built-in `_legacy.bin` Extractor (v0.3.0)** — Decompresses legacy Workshop mods and map archives directly into `data/` or `Shogun2/maps/`.
 - **Clean Vanilla / Multiplayer Launch (v0.3.0)** — One-click **Launch Vanilla (MP)** launches unmodded Shogun 2 without losing your saved modlist or load order.
 - **Fast Workshop Uploader (v0.2.0)** — Stage any `.pack` mod or map, pick a preview image, save reusable upload presets, and publish or update directly on the Shogun 2 Steam Workshop via SteamCMD (with 1-click SteamCMD setup).

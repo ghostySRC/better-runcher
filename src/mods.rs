@@ -21,6 +21,29 @@ pub const VANILLA_PACKS: &[&str] = &[
     "terrain.pack",
 ];
 
+/// Subfolder of `data/` holding Movie packs that must not auto-load right now.
+pub const PARKED_MOVIES_DIR: &str = "_disabled_movies";
+/// Subfolder of `data/` holding files that a synced or extracted pack would have overwritten.
+pub const REPLACED_PACKS_DIR: &str = "_replaced_packs";
+
+/// Move a file out of the way instead of overwriting it.
+pub fn set_aside(data_dir: &Path, path: &Path) -> Result<(), String> {
+    let dir = data_dir.join(REPLACED_PACKS_DIR);
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create backup dir: {e}"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| "Invalid pack filename".to_string())?
+        .to_string_lossy()
+        .to_string();
+    let mut dst = dir.join(&name);
+    let mut n = 1;
+    while dst.exists() {
+        dst = dir.join(format!("{name}.{n}"));
+        n += 1;
+    }
+    fs::rename(path, dst).map_err(|e| format!("Failed to back up {name}: {e}"))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PackType {
     Boot,
@@ -109,12 +132,19 @@ pub fn app_state_path() -> PathBuf {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AppSettings {
     pub auto_check_updates: bool,
+    #[serde(default = "enabled_by_default")]
+    pub backup_before_launch: bool,
+}
+
+fn enabled_by_default() -> bool {
+    true
 }
 
 impl Default for AppSettings {
     fn default() -> Self {
         Self {
             auto_check_updates: true,
+            backup_before_launch: true,
         }
     }
 }
@@ -282,9 +312,9 @@ pub fn discover_workshop_mods(paths: &SteamPaths) -> (Vec<WorkshopMod>, Vec<Stri
                 if resolved_pack_path.is_none() {
                     if let Some((_, se)) = saved_entry {
                         if let Some(p) = &se.pack_path {
-                            if p.is_file() {
-                                resolved_pack_path = Some(p.clone());
-                                in_game_data = is_in_data_dir(p, game_data_dir.as_deref());
+                            if let Some(p) = locate_pack(p, game_data_dir.as_deref()) {
+                                in_game_data = is_in_data_dir(&p, game_data_dir.as_deref());
+                                resolved_pack_path = Some(p);
                             }
                         }
                     } else if let Some(seed) = seed_entry {
@@ -382,12 +412,15 @@ pub fn discover_workshop_mods(paths: &SteamPaths) -> (Vec<WorkshopMod>, Vec<Stri
 
     // Also discover standalone local .pack files in <game_dir>/data/
     if let Some(data_dir) = &game_data_dir {
-        let claimed: HashSet<String> = discovered
+        let mut claimed: HashSet<String> = discovered
             .iter()
             .map(|(_, m)| m.pack_name.to_ascii_lowercase())
             .collect();
 
-        if let Ok(entries) = fs::read_dir(data_dir) {
+        for dir in [data_dir.clone(), data_dir.join(PARKED_MOVIES_DIR)] {
+            let Ok(entries) = fs::read_dir(dir) else {
+                continue;
+            };
             for entry in entries.flatten() {
                 let p = entry.path();
                 if !p.is_file() {
@@ -412,14 +445,16 @@ pub fn discover_workshop_mods(paths: &SteamPaths) -> (Vec<WorkshopMod>, Vec<Stri
                 let (title, description, enabled, sort_idx) = if let Some((idx, se)) = saved_entry {
                     (se.title.clone(), se.description.clone(), se.enabled, *idx)
                 } else {
+                    // The game auto-loads Movie packs in data/, so a new one starts ticked.
                     (
                         pack_name.trim_end_matches(".pack").replace('_', " "),
                         String::new(),
-                        false,
+                        pack_type == PackType::Movie,
                         usize::MAX,
                     )
                 };
 
+                claimed.insert(name_lower);
                 let file_size = fs::metadata(&p).map(|m| m.len()).unwrap_or(0);
                 discovered.push((
                     sort_idx,
@@ -481,15 +516,28 @@ pub fn apply_remote_metadata(mods: &mut [WorkshopMod], updates: &[RemoteWorkshop
 }
 
 fn is_in_data_dir(path: &Path, data_dir: Option<&Path>) -> bool {
-    let Some(dd) = data_dir else {
+    let (Some(dd), Some(parent)) = (data_dir, path.parent()) else {
         return false;
     };
-    path.parent()
-        .map(|p| {
-            p.to_string_lossy()
-                .eq_ignore_ascii_case(&dd.to_string_lossy())
+    [dd.to_path_buf(), dd.join(PARKED_MOVIES_DIR)]
+        .iter()
+        .any(|d| {
+            parent
+                .to_string_lossy()
+                .eq_ignore_ascii_case(&d.to_string_lossy())
         })
-        .unwrap_or(false)
+}
+
+/// Resolve a saved pack path, following a `data/` pack that has been parked or restored since.
+fn locate_pack(saved: &Path, data_dir: Option<&Path>) -> Option<PathBuf> {
+    if saved.is_file() {
+        return Some(saved.to_path_buf());
+    }
+    let dd = data_dir.filter(|_| is_in_data_dir(saved, data_dir))?;
+    let name = saved.file_name()?;
+    [dd.join(name), dd.join(PARKED_MOVIES_DIR).join(name)]
+        .into_iter()
+        .find(|p| p.is_file())
 }
 
 struct SeedMeta {
@@ -690,6 +738,9 @@ pub fn extract_legacy_mod(m: &mut WorkshopMod, game_dir: Option<&Path>) -> Resul
         fs::create_dir_all(&data_dir).map_err(|e| format!("Failed to access data/: {e}"))?;
         let pack_name = format!("{base_name}.pack");
         let dst = data_dir.join(&pack_name);
+        if fs::read(&dst).is_ok_and(|existing| existing != payload) {
+            set_aside(&data_dir, &dst)?;
+        }
         fs::write(&dst, &payload).map_err(|e| format!("Failed to write {}: {e}", dst.display()))?;
         m.pack_type = read_pack_type(&dst);
         m.pack_name = pack_name.clone();

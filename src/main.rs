@@ -1,8 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod backup;
+mod bisect;
+mod conflicts;
 mod crash;
+mod details;
 mod launcher;
 mod mods;
+mod ordering;
+mod profiles;
+mod share;
 mod steam;
 mod updater;
 mod uploader;
@@ -32,6 +39,7 @@ use uploader::{
 enum ActiveTab {
     Mods,
     Upload,
+    Conflicts,
     CrashTracer,
     PatchNotes,
     Settings,
@@ -81,6 +89,12 @@ struct BetterRuncherApp {
     meta_rx: Option<Receiver<Result<Vec<RemoteWorkshopMeta>, String>>>,
     dirty: bool,
     settings: AppSettings,
+    profiles: profiles::ProfileUi,
+    selection: ordering::Selection,
+    share: share::ShareUi,
+    conflicts: conflicts::ConflictUi,
+    bisect: Option<bisect::Bisect>,
+    details: details::DetailsUi,
 
     // Uploader state
     upload_cfg: UploadConfig,
@@ -131,6 +145,7 @@ impl BetterRuncherApp {
         let local_packs = list_local_mod_packs(steam_paths.game_dir.as_deref());
         let steamcmd_path = find_steamcmd();
 
+        let details = details::DetailsUi::load(&mods);
         let mut app = Self {
             active_tab: ActiveTab::Mods,
             steam_paths,
@@ -143,6 +158,12 @@ impl BetterRuncherApp {
             meta_rx: None,
             dirty: false,
             settings: load_settings(),
+            profiles: profiles::ProfileUi::load(),
+            selection: Default::default(),
+            share: Default::default(),
+            conflicts: Default::default(),
+            bisect: bisect::load(),
+            details,
             upload_cfg,
             selected_preset_idx: 0,
             local_packs,
@@ -192,6 +213,7 @@ impl BetterRuncherApp {
         self.steam_paths = discover_steam_paths();
         let (mods, missing_ids) = discover_workshop_mods(&self.steam_paths);
         self.mods = mods;
+        self.details.record_new(&self.mods);
         self.local_packs = list_local_mod_packs(self.steam_paths.game_dir.as_deref());
         self.steamcmd_path = find_steamcmd();
         if self
@@ -364,6 +386,9 @@ impl BetterRuncherApp {
                 self.update_progress = None;
                 match res {
                     Ok(exe_path) => {
+                        if self.dirty {
+                            let _ = save_state(&self.mods);
+                        }
                         if std::process::Command::new(&exe_path).spawn().is_ok() {
                             std::process::exit(0);
                         } else {
@@ -474,6 +499,7 @@ impl BetterRuncherApp {
             return;
         };
 
+        let sha256 = upd.sha256.clone();
         self.update_applying = true;
         self.update_installing = false;
         self.update_progress = Some((0, None));
@@ -482,7 +508,7 @@ impl BetterRuncherApp {
         self.update_apply_rx = Some(rx);
         let ctx = ctx.clone();
         std::thread::spawn(move || {
-            let res = download_and_apply_update_with_progress(&url, |prog| {
+            let res = download_and_apply_update_with_progress(&url, sha256.as_deref(), |prog| {
                 let _ = tx.send(prog);
                 ctx.request_repaint();
             });
@@ -491,7 +517,25 @@ impl BetterRuncherApp {
         });
     }
 
+    /// Back up before launching. A failure is reported and stops the launch.
+    fn backup_before_launch(&mut self) -> bool {
+        if !self.settings.backup_before_launch {
+            return true;
+        }
+        match backup::backup_now(self.profiles.active.as_deref()) {
+            Ok(_) => true,
+            Err(e) => {
+                self.status_msg =
+                    format!("{e}. Not launched; you can turn backups off in Settings.");
+                false
+            }
+        }
+    }
+
     fn launch_vanilla(&mut self, ctx: &egui::Context) {
+        if !self.backup_before_launch() {
+            return;
+        }
         let _ = save_state(&self.mods);
         match launcher::prepare_vanilla_launch(self.steam_paths.game_dir.as_deref()) {
             Ok(parked) => match launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
@@ -551,11 +595,11 @@ impl BetterRuncherApp {
     }
 
     fn save_all(&mut self) {
-        match (
-            save_state(&self.mods),
-            launcher::write_user_script(&self.mods, self.steam_paths.game_dir.as_deref()),
-        ) {
-            (Ok(()), Ok((path, count, skipped))) => {
+        // Sync first: it can move packs, and the saved state should record where they ended up.
+        let script =
+            launcher::write_user_script(&mut self.mods, self.steam_paths.game_dir.as_deref());
+        match (save_state(&self.mods), script) {
+            (Ok(()), Ok((path, count, skipped, backed_up))) => {
                 self.dirty = false;
                 if skipped > 0 {
                     self.status_msg = format!(
@@ -565,6 +609,11 @@ impl BetterRuncherApp {
                 } else {
                     self.status_msg = format!("Saved {count} mods to {}", path.display());
                 }
+                if backed_up > 0 {
+                    self.status_msg.push_str(&format!(
+                        ". Backed up {backed_up} existing pack(s) to data/_replaced_packs"
+                    ));
+                }
             }
             (Err(e), _) | (_, Err(e)) => {
                 self.status_msg = format!("Error: {e}");
@@ -573,6 +622,9 @@ impl BetterRuncherApp {
     }
 
     fn launch_game(&mut self, ctx: &egui::Context) {
+        if !self.backup_before_launch() {
+            return;
+        }
         self.save_all();
         match launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
             Ok(child) => {
@@ -664,6 +716,7 @@ impl BetterRuncherApp {
     }
 
     fn render_mods_ui(&mut self, ctx: &egui::Context) {
+        let thumbnail = self.selected_thumbnail(ctx);
         egui::SidePanel::right("details_panel")
             .default_width(360.0)
             .min_width(260.0)
@@ -708,6 +761,10 @@ impl BetterRuncherApp {
                             return;
                         }
                     }
+                    if let Some(picture) = &thumbnail {
+                        ui.add_space(4.0);
+                        ui.add(egui::Image::new(picture).max_height(180.0));
+                    }
                     ui.separator();
 
                     egui::Grid::new("mod_meta_grid")
@@ -742,6 +799,12 @@ impl BetterRuncherApp {
                             };
                             ui.label(src);
                             ui.end_row();
+
+                            if m.time_updated > 0 {
+                                ui.label(egui::RichText::new("Updated:").weak());
+                                ui.label(details::format_date(m.time_updated));
+                                ui.end_row();
+                            }
                         });
 
                     if let Some(p) = &m.pack_path {
@@ -755,7 +818,7 @@ impl BetterRuncherApp {
                         if m.description.is_empty() {
                             ui.label(egui::RichText::new("No description cached.").weak());
                         } else {
-                            ui.label(&m.description);
+                            ui.label(details::clean_description(&m.description));
                         }
                     });
                 } else {
@@ -778,6 +841,7 @@ impl BetterRuncherApp {
             let needle = self.search.trim().to_ascii_lowercase();
             let mut move_action: Option<(usize, isize)> = None;
             let mut resort_enabled = false;
+            let mut drop_target: Option<(egui::Response, String)> = None;
             let mut enabled_order = 0usize;
 
             let order_nums: Vec<Option<usize>> = self
@@ -814,14 +878,27 @@ impl BetterRuncherApp {
             egui::ScrollArea::vertical()
                 .auto_shrink([false, false])
                 .show_rows(ui, 26.0, visible_indices.len(), |ui, row_range| {
+                    // Scroll the list while a mod is dragged near its top or bottom edge.
+                    if egui::DragAndDrop::has_payload_of_type::<ordering::DragMod>(ui.ctx()) {
+                        if let Some(p) = ui.input(|i| i.pointer.interact_pos()) {
+                            let clip = ui.clip_rect();
+                            if p.y < clip.top() + 30.0 {
+                                ui.scroll_with_delta(egui::vec2(0.0, 8.0));
+                                ui.ctx().request_repaint();
+                            } else if p.y > clip.bottom() - 30.0 {
+                                ui.scroll_with_delta(egui::vec2(0.0, -8.0));
+                                ui.ctx().request_repaint();
+                            }
+                        }
+                    }
                     for row in row_range {
                         let idx = visible_indices[row];
-                        let is_selected = self
-                            .selected_id
-                            .as_ref()
-                            .is_some_and(|id| id == &self.mods[idx].steam_id);
+                        let row_id = self.mods[idx].steam_id.clone();
+                        let is_selected = self.selected_id.as_ref() == Some(&row_id)
+                            || self.selection.ids.contains(&row_id);
+                        let mut clicked = false;
 
-                        ui.horizontal(|ui| {
+                        let row_response = ui.horizontal(|ui| {
                             let order_text = match order_nums[idx] {
                                 Some(n) => format!("{n:>2}"),
                                 None => " -".to_string(),
@@ -839,9 +916,11 @@ impl BetterRuncherApp {
                                 egui::RichText::new(&self.mods[idx].title)
                             };
 
-                            if ui.selectable_label(is_selected, title_text).clicked() {
-                                self.selected_id = Some(self.mods[idx].steam_id.clone());
-                            }
+                            let title = ui
+                                .selectable_label(is_selected, title_text)
+                                .interact(egui::Sense::click_and_drag());
+                            title.dnd_set_drag_payload(ordering::DragMod(row_id.clone()));
+                            clicked = title.clicked();
 
                             ui.with_layout(
                                 egui::Layout::right_to_left(egui::Align::Center),
@@ -852,13 +931,13 @@ impl BetterRuncherApp {
                                         && self.mods[idx].enabled == self.mods[idx - 1].enabled;
 
                                     if ui
-                                        .add_enabled(can_move_down, egui::Button::new("▼").small())
+                                        .add_enabled(can_move_down, egui::Button::new("⏷").small())
                                         .clicked()
                                     {
                                         move_action = Some((idx, 1));
                                     }
                                     if ui
-                                        .add_enabled(can_move_up, egui::Button::new("▲").small())
+                                        .add_enabled(can_move_up, egui::Button::new("⏶").small())
                                         .clicked()
                                     {
                                         move_action = Some((idx, -1));
@@ -880,6 +959,14 @@ impl BetterRuncherApp {
                                         _ => ("[Mod]", egui::Color32::GRAY),
                                     };
                                     ui.label(egui::RichText::new(badge.0).small().color(badge.1));
+                                    if self.details.is_updated(&self.mods[idx]) {
+                                        ui.label(
+                                            egui::RichText::new("[Updated]")
+                                                .small()
+                                                .color(egui::Color32::YELLOW),
+                                        )
+                                        .on_hover_text("Changed since you last clicked this mod");
+                                    }
                                     ui.label(
                                         egui::RichText::new(&self.mods[idx].pack_name)
                                             .small()
@@ -888,6 +975,17 @@ impl BetterRuncherApp {
                                 },
                             );
                         });
+                        if clicked {
+                            let modifiers = ui.input(|i| i.modifiers);
+                            self.click_mod(idx, &visible_indices, modifiers);
+                        }
+                        // The list may only be reordered after every row has been drawn.
+                        if row_response.response.contains_pointer() {
+                            drop_target = Some((row_response.response, row_id));
+                        }
+                    }
+                    if let Some((response, id)) = drop_target.take() {
+                        self.drop_on_row(ui, &response, &id);
                     }
                 });
 
@@ -944,7 +1042,7 @@ impl BetterRuncherApp {
                                     ui.with_layout(
                                         egui::Layout::right_to_left(egui::Align::Center),
                                         |ui| {
-                                            if ui.small_button("✕").clicked() {
+                                            if ui.small_button("✖").clicked() {
                                                 delete_idx = Some(i);
                                             }
                                         },
@@ -1237,6 +1335,40 @@ impl BetterRuncherApp {
                     self.status_msg = format!("Settings save error: {e}");
                 }
             }
+
+            ui.separator();
+            if ui
+                .checkbox(
+                    &mut self.settings.backup_before_launch,
+                    "Back up saved games and preferences before each launch (keeps the last 10)",
+                )
+                .changed()
+            {
+                if let Err(e) = save_settings(&self.settings) {
+                    self.status_msg = format!("Settings save error: {e}");
+                }
+            }
+            ui.horizontal(|ui| {
+                if ui.button("Back up now").clicked() {
+                    self.status_msg =
+                        match backup::backup_now(self.profiles.active.as_deref()) {
+                            Ok(Some(dir)) => format!("Backed up to {}", dir.display()),
+                            Ok(None) => "Nothing to back up yet.".to_string(),
+                            Err(e) => e,
+                        };
+                }
+                if backup::backups_dir().is_dir() && ui.button("Open backups folder").clicked() {
+                    launcher::open_in_explorer(&backup::backups_dir());
+                }
+            });
+            ui.label(
+                egui::RichText::new(
+                    "To restore, close the game and copy the files back into \
+                     %APPDATA%\\The Creative Assembly\\Shogun2.",
+                )
+                .small()
+                .weak(),
+            );
         });
     }
 
@@ -1526,6 +1658,10 @@ impl BetterRuncherApp {
 impl eframe::App for BetterRuncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
+        self.update_conflicts();
+        if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
+            let _ = save_state(&self.mods);
+        }
 
         egui::TopBottomPanel::top("top_bar").show(ctx, |ui| {
             ui.add_space(6.0);
@@ -1558,6 +1694,15 @@ impl eframe::App for BetterRuncherApp {
                     .clicked()
                 {
                     self.active_tab = ActiveTab::Upload;
+                }
+                if ui
+                    .selectable_label(
+                        self.active_tab == ActiveTab::Conflicts,
+                        self.conflict_tab_label(),
+                    )
+                    .clicked()
+                {
+                    self.active_tab = ActiveTab::Conflicts;
                 }
                 if ui
                     .selectable_label(self.active_tab == ActiveTab::CrashTracer, "Crash Tracer")
@@ -1636,7 +1781,7 @@ impl eframe::App for BetterRuncherApp {
                             .hint_text("Name, .pack, or ID...")
                             .desired_width(210.0),
                     );
-                    if !self.search.is_empty() && ui.button("✕").clicked() {
+                    if !self.search.is_empty() && ui.button("✖").clicked() {
                         self.search.clear();
                     }
 
@@ -1675,6 +1820,13 @@ impl eframe::App for BetterRuncherApp {
                     );
                     ui.checkbox(&mut self.show_script_preview, "Script Preview");
                 });
+                ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    self.profile_controls(ui);
+                    self.share_controls(ui);
+                    ui.separator();
+                    self.selection_controls(ui);
+                });
             }
             ui.add_space(4.0);
         });
@@ -1711,10 +1863,16 @@ impl eframe::App for BetterRuncherApp {
             });
         });
 
+        self.share_window(ctx);
+
         match self.active_tab {
             ActiveTab::Mods => self.render_mods_ui(ctx),
             ActiveTab::Upload => self.render_upload_ui(ctx),
-            ActiveTab::CrashTracer => self.render_crash_tracer_ui(ctx),
+            ActiveTab::Conflicts => self.render_conflicts_ui(ctx),
+            ActiveTab::CrashTracer => {
+                self.render_bisect_ui(ctx);
+                self.render_crash_tracer_ui(ctx);
+            }
             ActiveTab::PatchNotes => self.render_patch_notes_ui(ctx),
             ActiveTab::Settings => self.render_settings_ui(ctx),
         }

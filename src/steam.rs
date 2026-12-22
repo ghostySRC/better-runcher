@@ -27,6 +27,7 @@ pub struct RemoteWorkshopMeta {
     pub description: String,
     pub file_size: u64,
     pub time_updated: u64,
+    pub preview_url: String,
 }
 
 /// Locate Steam installation and Shogun 2 (34330) game + workshop directories.
@@ -249,6 +250,7 @@ struct PublishedFileDetail {
     description: Option<String>,
     file_size: Option<serde_json::Value>,
     time_updated: Option<u64>,
+    preview_url: Option<String>,
 }
 
 /// Batch-fetch Steam Workshop titles & descriptions for missing items.
@@ -298,6 +300,7 @@ pub fn fetch_workshop_details(ids: &[String]) -> Result<Vec<RemoteWorkshopMeta>,
                     description,
                     file_size,
                     time_updated,
+                    preview_url: d.preview_url.unwrap_or_default(),
                 });
             }
         }

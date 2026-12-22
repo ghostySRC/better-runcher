@@ -1,7 +1,7 @@
 use serde::Deserialize;
 use std::fs;
 use std::io::{Cursor, Read};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
 
 pub const APP_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -15,6 +15,8 @@ pub struct ReleaseInfo {
     pub body: String,
     pub html_url: String,
     pub download_url: Option<String>,
+    /// SHA-256 of the download as GitHub recorded it, if it did.
+    pub sha256: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -29,6 +31,7 @@ struct GitHubRelease {
 struct GitHubAsset {
     name: String,
     browser_download_url: String,
+    digest: Option<String>,
 }
 
 fn parse_semver(tag: &str) -> Option<(u32, u32, u32)> {
@@ -66,24 +69,50 @@ pub fn check_for_updates() -> Result<Option<ReleaseInfo>, String> {
         return Ok(None);
     }
 
-    let download_url = resp.assets.and_then(|assets| {
-        assets
+    let asset = resp.assets.and_then(|mut assets| {
+        let ends = |a: &GitHubAsset, ext: &str| a.name.to_ascii_lowercase().ends_with(ext);
+        let index = assets
             .iter()
-            .find(|a| a.name.to_ascii_lowercase().ends_with(".zip"))
-            .or_else(|| {
-                assets
-                    .iter()
-                    .find(|a| a.name.to_ascii_lowercase().ends_with(".exe"))
-            })
-            .map(|a| a.browser_download_url.clone())
+            .position(|a| ends(a, ".zip"))
+            .or_else(|| assets.iter().position(|a| ends(a, ".exe")))?;
+        Some(assets.swap_remove(index))
     });
+    let sha256 = asset
+        .as_ref()
+        .and_then(|a| a.digest.as_deref()?.strip_prefix("sha256:"))
+        .map(str::to_string);
 
     Ok(Some(ReleaseInfo {
         tag: resp.tag_name,
         body: resp.body.unwrap_or_default(),
         html_url: resp.html_url,
-        download_url,
+        download_url: asset.map(|a| a.browser_download_url),
+        sha256,
     }))
+}
+
+/// Compare a download with its published SHA-256, using Windows to do the hashing.
+fn verify_sha256(bytes: &[u8], expected: &str, scratch: &Path) -> Result<(), String> {
+    fs::write(scratch, bytes).map_err(|e| format!("Failed to write download: {e}"))?;
+    let mut command = Command::new("certutil");
+    command.arg("-hashfile").arg(scratch).arg("SHA256");
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(&mut command, 0x0800_0000);
+    let output = command.output();
+    let _ = fs::remove_file(scratch);
+    let output = output.map_err(|e| format!("Could not check the download: {e}"))?;
+
+    // The hash is the only line of 64 hex digits, whatever language Windows uses.
+    let actual = String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .map(|line| line.replace(' ', "").trim().to_string())
+        .find(|line| line.len() == 64 && line.chars().all(|c| c.is_ascii_hexdigit()))
+        .ok_or("Could not check the download.")?;
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err("The download does not match the published checksum. Nothing was installed.".into())
+    }
 }
 
 pub fn open_url(url: &str) {
@@ -150,6 +179,7 @@ fn extract_exe_bytes(downloaded: Vec<u8>) -> Result<Vec<u8>, String> {
 /// binary, and return the path to relaunch.
 pub fn download_and_apply_update_with_progress(
     download_url: &str,
+    sha256: Option<&str>,
     mut on_progress: impl FnMut(UpdateProgress),
 ) -> Result<PathBuf, String> {
     let current_exe =
@@ -191,6 +221,10 @@ pub fn download_and_apply_update_with_progress(
 
     on_progress(UpdateProgress::Installing);
 
+    if let Some(expected) = sha256 {
+        verify_sha256(&bytes, expected, &parent.join("better-runcher.download"))?;
+    }
+
     let exe_bytes = extract_exe_bytes(bytes)?;
 
     fs::write(&staged_exe, &exe_bytes)
@@ -220,6 +254,24 @@ pub struct PatchNoteEntry {
 }
 
 pub const PATCH_NOTES: &[PatchNoteEntry] = &[
+    PatchNoteEntry {
+        version: "v0.5.0",
+        date: "2026-12-22",
+        highlights: &[
+            "Profiles: save, switch and delete named mod sets.",
+            "Drag mods to reorder; Ctrl/Shift-click to select several and change them together.",
+            "Copy a load-order code to share, or paste one, with links to any missing Workshop mods.",
+            "Conflicts tab: lists enabled packs that contain the same files.",
+            "Crash finder in Crash Tracer: narrows down a crashing mod by testing half at a time.",
+            "Workshop thumbnails, cleaner descriptions, update dates and [Updated] badges.",
+            "Saves and preferences are backed up before each launch (last 10 kept; can be turned off in Settings).",
+            "Updates are checked against GitHub's SHA-256 checksum before installing.",
+            "Fixed: unticked Movie packs no longer load anyway. They are moved to data/_disabled_movies.",
+            "Fixed: unmanaged packs in data/ are backed up to data/_replaced_packs before being overwritten.",
+            "Fixed: conflict scanner misread some pack headers; unsaved changes are now saved on close and before updating.",
+            "Fixed: arrow and remove buttons showing as empty boxes.",
+        ],
+    },
     PatchNoteEntry {
         version: "v0.4.7",
         date: "2026-12-17",
@@ -321,6 +373,15 @@ mod tests {
         assert!(is_newer_version("v1.0.0", "0.3.0"));
         assert!(!is_newer_version("v0.3.0", "0.3.0"));
         assert!(!is_newer_version("v0.2.9", "0.3.0"));
+    }
+
+    #[test]
+    fn checksum_accepts_a_match_and_rejects_a_mismatch() {
+        let file = std::env::temp_dir().join("better_runcher_hash_test");
+        let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        assert!(verify_sha256(b"abc", abc, &file).is_ok());
+        assert!(verify_sha256(b"abd", abc, &file).is_err());
+        assert!(!file.exists());
     }
 
     #[test]

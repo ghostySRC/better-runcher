@@ -1,4 +1,7 @@
-use crate::mods::{read_pack_type, PackType, WorkshopMod, VANILLA_PACKS};
+use crate::mods::{
+    read_pack_type, set_aside, PackType, WorkshopMod, PARKED_MOVIES_DIR, REPLACED_PACKS_DIR,
+    VANILLA_PACKS,
+};
 use crate::steam::SHOGUN2_APP_ID;
 use std::collections::HashSet;
 use std::fs;
@@ -67,7 +70,8 @@ pub fn build_user_script(mods: &[WorkshopMod]) -> (String, usize, usize) {
 
 /// Sync enabled workshop `.pack` files into `<game_dir>/data/` (hardlink with copy fallback)
 /// because Shogun 2 ignores `add_working_directory` and only reads packs from `data/`.
-fn sync_workshop_packs_to_data(mods: &[WorkshopMod], game_dir: &Path) -> Result<(), String> {
+/// Returns how many existing files were backed up to make room.
+fn sync_workshop_packs_to_data(mods: &mut [WorkshopMod], game_dir: &Path) -> Result<usize, String> {
     let data_dir = game_dir.join("data");
     if !data_dir.is_dir() {
         return Err(format!(
@@ -78,9 +82,39 @@ fn sync_workshop_packs_to_data(mods: &[WorkshopMod], game_dir: &Path) -> Result<
 
     let prev_managed = load_managed_packs();
     let mut next_managed = HashSet::new();
+    let result = sync_packs(mods, &data_dir, &prev_managed, &mut next_managed);
+    if result.is_err() {
+        // Keep tracking earlier packs so a later save can still clean them up.
+        next_managed.extend(prev_managed);
+    }
+    save_managed_packs(&next_managed);
+    result
+}
 
-    // Restore any Movie packs temporarily parked during Vanilla launch
-    let parked_dir = data_dir.join("_disabled_movies");
+fn contains_name(packs: &HashSet<String>, name: &str) -> bool {
+    packs.iter().any(|p| p.eq_ignore_ascii_case(name))
+}
+
+/// Put back a file that was set aside for a synced pack. Movie packs stay in the
+/// backup folder, because in `data/` they would load with their mod unticked.
+fn restore_replaced(data_dir: &Path, name: &str) {
+    let backup = data_dir.join(REPLACED_PACKS_DIR).join(name);
+    let target = data_dir.join(name);
+    if backup.is_file() && !target.exists() && read_pack_type(&backup) != PackType::Movie {
+        let _ = fs::rename(backup, target);
+    }
+}
+
+fn sync_packs(
+    mods: &mut [WorkshopMod],
+    data_dir: &Path,
+    prev_managed: &HashSet<String>,
+    next_managed: &mut HashSet<String>,
+) -> Result<usize, String> {
+    let mut set_aside_count = 0usize;
+
+    // Restore any Movie packs parked by an earlier save or Vanilla launch
+    let parked_dir = data_dir.join(PARKED_MOVIES_DIR);
     if parked_dir.is_dir() {
         if let Ok(entries) = fs::read_dir(&parked_dir) {
             for entry in entries.flatten() {
@@ -102,7 +136,8 @@ fn sync_workshop_packs_to_data(mods: &[WorkshopMod], game_dir: &Path) -> Result<
         let Some(src) = &m.pack_path else {
             continue;
         };
-        if !src.is_file() {
+        // With two mods sharing a filename, the one higher in the list wins.
+        if !src.is_file() || contains_name(next_managed, &m.pack_name) {
             continue;
         }
 
@@ -117,7 +152,12 @@ fn sync_workshop_packs_to_data(mods: &[WorkshopMod], game_dir: &Path) -> Result<
 
         if needs_sync {
             if dst.exists() {
-                let _ = fs::remove_file(&dst);
+                if contains_name(prev_managed, &m.pack_name) {
+                    let _ = fs::remove_file(&dst);
+                } else {
+                    set_aside(data_dir, &dst)?;
+                    set_aside_count += 1;
+                }
             }
             if fs::hard_link(src, &dst).is_err() {
                 fs::copy(src, &dst)
@@ -129,15 +169,42 @@ fn sync_workshop_packs_to_data(mods: &[WorkshopMod], game_dir: &Path) -> Result<
     }
 
     // Remove workshop packs we previously placed in data/ if they are now disabled
-    for old_pack in prev_managed.difference(&next_managed) {
+    for old_pack in prev_managed {
+        if contains_name(next_managed, old_pack) {
+            continue;
+        }
         let target = data_dir.join(old_pack);
         if target.is_file() {
             let _ = fs::remove_file(target);
         }
+        restore_replaced(data_dir, old_pack);
     }
 
-    save_managed_packs(&next_managed);
-    Ok(())
+    // Movie packs load just by being in data/, so unticked ones have to be moved out
+    for m in mods.iter_mut() {
+        if !m.in_game_data || m.pack_path.is_none() {
+            continue;
+        }
+        let live = data_dir.join(&m.pack_name);
+        if !live.is_file() {
+            continue;
+        }
+        if m.enabled || m.pack_type != PackType::Movie {
+            m.pack_path = Some(live);
+            continue;
+        }
+        fs::create_dir_all(&parked_dir)
+            .map_err(|e| format!("Failed to create {PARKED_MOVIES_DIR}: {e}"))?;
+        let parked = parked_dir.join(&m.pack_name);
+        if parked.exists() {
+            set_aside(data_dir, &parked)?;
+        }
+        fs::rename(&live, &parked)
+            .map_err(|e| format!("Failed to disable {}: {e}", m.pack_name))?;
+        m.pack_path = Some(parked);
+    }
+
+    Ok(set_aside_count)
 }
 
 pub fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
@@ -151,11 +218,12 @@ pub fn encode_utf16le_with_bom(text: &str) -> Vec<u8> {
 }
 
 pub fn write_user_script(
-    mods: &[WorkshopMod],
+    mods: &mut [WorkshopMod],
     game_dir: Option<&Path>,
-) -> Result<(PathBuf, usize, usize), String> {
+) -> Result<(PathBuf, usize, usize, usize), String> {
+    let mut set_aside_count = 0;
     if let Some(dir) = game_dir {
-        sync_workshop_packs_to_data(mods, dir)?;
+        set_aside_count = sync_workshop_packs_to_data(mods, dir)?;
     }
 
     let path = user_script_path();
@@ -166,7 +234,7 @@ pub fn write_user_script(
     let (content, active_count, skipped_legacy) = build_user_script(mods);
     let encoded = encode_utf16le_with_bom(&content);
     fs::write(&path, encoded).map_err(|e| format!("Failed to write user.script.txt: {e}"))?;
-    Ok((path, active_count, skipped_legacy))
+    Ok((path, active_count, skipped_legacy, set_aside_count))
 }
 
 /// Prepare a clean unmodded launch (preserving saved state.json):
@@ -182,10 +250,11 @@ pub fn prepare_vanilla_launch(game_dir: Option<&Path>) -> Result<usize, String> 
                 if target.is_file() {
                     let _ = fs::remove_file(target);
                 }
+                restore_replaced(&data_dir, &pack);
             }
             save_managed_packs(&HashSet::new());
 
-            let parked_dir = data_dir.join("_disabled_movies");
+            let parked_dir = data_dir.join(PARKED_MOVIES_DIR);
             if let Ok(entries) = fs::read_dir(&data_dir) {
                 for entry in entries.flatten() {
                     let p = entry.path();
@@ -198,7 +267,11 @@ pub fn prepare_vanilla_launch(game_dir: Option<&Path>) -> Result<usize, String> 
                     }
                     if read_pack_type(&p) == PackType::Movie {
                         let _ = fs::create_dir_all(&parked_dir);
-                        if fs::rename(&p, parked_dir.join(entry.file_name())).is_ok() {
+                        let parked = parked_dir.join(entry.file_name());
+                        if parked.exists() {
+                            set_aside(&data_dir, &parked)?;
+                        }
+                        if fs::rename(&p, parked).is_ok() {
                             parked_movies += 1;
                         }
                     }
@@ -301,6 +374,69 @@ mod tests {
         assert!(!script.contains("movie_b.pack"));
         assert!(!script.contains("disabled_c.pack"));
         assert!(!script.contains("add_working_directory"));
+    }
+
+    /// A fresh temp `data/` folder plus a separate workshop folder.
+    fn temp_dirs(name: &str) -> (PathBuf, PathBuf) {
+        let root = std::env::temp_dir().join(format!("better_runcher_{name}"));
+        let _ = fs::remove_dir_all(&root);
+        let (data, ws) = (root.join("data"), root.join("ws"));
+        fs::create_dir_all(&data).unwrap();
+        fs::create_dir_all(&ws).unwrap();
+        (data, ws)
+    }
+
+    fn test_mod(path: PathBuf, pack_type: PackType, in_game_data: bool) -> WorkshopMod {
+        WorkshopMod {
+            steam_id: "1".into(),
+            title: "Test".into(),
+            pack_name: path.file_name().unwrap().to_string_lossy().to_string(),
+            pack_path: Some(path),
+            workshop_dir: PathBuf::new(),
+            is_legacy: false,
+            pack_type,
+            enabled: true,
+            file_size: 0,
+            time_updated: 0,
+            description: String::new(),
+            in_game_data,
+        }
+    }
+
+    #[test]
+    fn unticked_movie_pack_in_data_is_parked_and_comes_back() {
+        let (data, _) = temp_dirs("park_movie");
+        fs::write(data.join("m.pack"), b"movie").unwrap();
+        let mut mods = vec![test_mod(data.join("m.pack"), PackType::Movie, true)];
+        let (prev, mut next) = (HashSet::new(), HashSet::new());
+
+        mods[0].enabled = false;
+        sync_packs(&mut mods, &data, &prev, &mut next).unwrap();
+        assert!(!data.join("m.pack").exists());
+        assert!(data.join(PARKED_MOVIES_DIR).join("m.pack").is_file());
+
+        mods[0].enabled = true;
+        sync_packs(&mut mods, &data, &prev, &mut next).unwrap();
+        assert!(data.join("m.pack").is_file());
+        assert_eq!(mods[0].pack_path, Some(data.join("m.pack")));
+    }
+
+    #[test]
+    fn existing_pack_is_backed_up_and_restored() {
+        let (data, ws) = temp_dirs("backup_pack");
+        fs::write(data.join("a.pack"), b"my own work").unwrap();
+        fs::write(ws.join("a.pack"), b"workshop version").unwrap();
+        let mut mods = vec![test_mod(ws.join("a.pack"), PackType::Mod, false)];
+
+        let mut managed = HashSet::new();
+        let count = sync_packs(&mut mods, &data, &HashSet::new(), &mut managed).unwrap();
+        assert_eq!(count, 1);
+        assert_eq!(fs::read(data.join("a.pack")).unwrap(), b"workshop version");
+
+        mods[0].enabled = false;
+        sync_packs(&mut mods, &data, &managed, &mut HashSet::new()).unwrap();
+        assert_eq!(fs::read(data.join("a.pack")).unwrap(), b"my own work");
+        assert_eq!(fs::read(ws.join("a.pack")).unwrap(), b"workshop version");
     }
 
     #[test]

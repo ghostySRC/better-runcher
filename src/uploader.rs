@@ -1,4 +1,4 @@
-use crate::mods::{read_pack_type, PackType, VANILLA_PACKS};
+use crate::mods::{read_pack_type, PackType, PARKED_MOVIES_DIR, VANILLA_PACKS};
 use crate::steam::SHOGUN2_APP_ID;
 use serde::{Deserialize, Serialize};
 use std::fs;
@@ -174,11 +174,11 @@ pub fn list_local_mod_packs(game_dir: Option<&Path>) -> Vec<PathBuf> {
     let Some(data_dir) = game_dir.map(|g| g.join("data")) else {
         return Vec::new();
     };
-    let Ok(entries) = fs::read_dir(data_dir) else {
-        return Vec::new();
-    };
-
     let mut packs = Vec::new();
+    let entries = [data_dir.join(PARKED_MOVIES_DIR), data_dir]
+        .into_iter()
+        .filter_map(|dir| fs::read_dir(dir).ok())
+        .flatten();
     for entry in entries.flatten() {
         let p = entry.path();
         if !p.is_file() {

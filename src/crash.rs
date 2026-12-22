@@ -318,7 +318,7 @@ fn query_windows_crash_events() -> Vec<CrashEvent> {
     Vec::new()
 }
 
-/// Safely reads internal file paths from a PFH2/PFH3/PFH4 `.pack` file index.
+/// Safely reads internal file paths from a PFH2/PFH3/PFH4/PFH5 `.pack` file index.
 /// Returns an empty vector if the file is unreadable or has an unexpected layout.
 pub fn read_pack_internal_paths(path: &Path) -> Vec<String> {
     let Ok(mut file) = File::open(path) else {
@@ -337,7 +337,7 @@ pub fn read_pack_internal_paths(path: &Path) -> Vec<String> {
     }
 
     let magic = &header[0..4];
-    if magic != b"PFH3" && magic != b"PFH4" && magic != b"PFH2" {
+    if magic != b"PFH2" && magic != b"PFH3" && magic != b"PFH4" && magic != b"PFH5" {
         return Vec::new();
     }
 
@@ -351,13 +351,9 @@ pub fn read_pack_internal_paths(path: &Path) -> Vec<String> {
         return Vec::new();
     }
 
-    // PFH3/PFH4 header is 24 bytes if no timestamp, 28 bytes with timestamp;
-    // PFH4 has 28 bytes (includes timestamp at 24..28), PFH3 has 24 bytes unless extended.
-    let header_len: u64 = if magic == b"PFH4" || (flags & 0x40) != 0 {
-        28
-    } else {
-        24
-    };
+    // PFH2/PFH3 headers end in an 8-byte timestamp, PFH4/PFH5 in a 4-byte one.
+    let is_old = magic == b"PFH2" || magic == b"PFH3";
+    let header_len: u64 = if is_old { 32 } else { 28 };
 
     let index_offset = header_len.saturating_add(deps_size);
     if index_offset.saturating_add(index_size as u64) > file_len {
@@ -373,8 +369,14 @@ pub fn read_pack_internal_paths(path: &Path) -> Vec<String> {
         return Vec::new();
     }
 
-    let has_entry_timestamp = magic == b"PFH4" && (flags & 0x10) != 0;
-    let entry_prefix = if has_entry_timestamp { 8 } else { 4 };
+    // Each entry is a u32 size, an optional timestamp (flag 0x40), a PFH5-only
+    // compression byte, then the null-terminated path.
+    let timestamp_len = match (flags & 0x40 != 0, is_old) {
+        (false, _) => 0,
+        (true, true) => 8,
+        (true, false) => 4,
+    };
+    let entry_prefix = 4 + timestamp_len + usize::from(magic == b"PFH5");
 
     let mut paths = Vec::with_capacity(num_files.min(2048));
     let mut pos = 0usize;
@@ -785,6 +787,7 @@ mod tests {
         data.extend_from_slice(&0u32.to_le_bytes()); // deps_size
         data.extend_from_slice(&2u32.to_le_bytes()); // num_files
         data.extend_from_slice(&(index.len() as u32).to_le_bytes()); // index_size
+        data.extend_from_slice(&0x01DB_5A3C_9F12_4E80u64.to_le_bytes()); // timestamp
         data.extend_from_slice(&index);
         data.extend_from_slice(&[0u8; 300]); // dummy payload
 
