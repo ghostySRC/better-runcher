@@ -255,6 +255,17 @@ pub struct PatchNoteEntry {
 
 pub const PATCH_NOTES: &[PatchNoteEntry] = &[
     PatchNoteEntry {
+        version: "v0.5.1",
+        date: "2026-12-26",
+        highlights: &[
+            "Restore a save backup from Settings. Your current files are backed up first.",
+            "Undo and redo changes to the mod list, including Enable All and Disable All (Ctrl+Z, Ctrl+Y).",
+            "Fixed: the game no longer launches when saving your mods failed.",
+            "Fixed: the game can no longer be launched while it is already running.",
+            "Fixed: a backup that fails partway is removed instead of counting as a complete one.",
+        ],
+    },
+    PatchNoteEntry {
         version: "v0.5.0",
         date: "2026-12-22",
         highlights: &[

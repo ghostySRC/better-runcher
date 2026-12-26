@@ -83,6 +83,16 @@ impl ProfileUi {
         }
     }
 
+    /// Follow an undo or redo. A profile deleted since then is not brought back.
+    pub fn set_active(&mut self, name: Option<String>) {
+        let name = name.filter(|n| self.store.profiles.iter().any(|p| &p.name == n));
+        if name != self.active {
+            // Otherwise "Save profile" would overwrite the profile just left.
+            self.name_input = name.clone().unwrap_or_default();
+            self.active = name;
+        }
+    }
+
     fn save(&self) -> Result<(), String> {
         let path = app_state_path().with_file_name("profiles.json");
         if let Some(parent) = path.parent() {

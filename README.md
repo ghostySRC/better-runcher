@@ -35,7 +35,8 @@ No fluff, just download and run:
 - **Profiles & Load-Order Codes (v0.5.0)** — Save named mod sets, and copy or paste a short code to share a load order, with links to any missing Workshop mods.
 - **Conflicts Tab (v0.5.0)** — Lists enabled packs that contain the same files.
 - **Crash Finder (v0.5.0)** — Narrows down a crashing mod by testing half of your mods at a time.
-- **Save Backups (v0.5.0)** — Copies saves and preferences to `%APPDATA%\BetterRuncher\backups` before each launch, keeping the last 10. Restore by copying the files back.
+- **Save Backups (v0.5.0)** — Copies saves and preferences to `%APPDATA%\BetterRuncher\backups` before each launch, keeping the last 10. Restore one from the Settings tab (v0.5.1); your current files are backed up first.
+- **Undo & Redo (v0.5.1)** — Step back through changes to the mod list with Ctrl+Z and Ctrl+Y, including Enable All, Disable All and profile switches.
 - **Movie Pack Safety (v0.5.0)** — Unticked Movie packs are moved to `data\_disabled_movies`; packs that would be overwritten are first backed up to `data\_replaced_packs`.
 - **Crash Tracer & Pack Conflict Scanner (v0.4.0)** — Monitors `shogun2.exe` exits, queries Windows Event Log crash reports, decodes NTSTATUS exit codes & faulting modules, inspects Shogun 2 logs and `.mdmp` dumps, and scans enabled `.pack` file tables for overlapping `db/`, `startpos.esf`, and `script/` conflicts with load-order solutions.
 - **In-App Auto-Updater & Patch Notes (v0.4.3)** — Automatically checks GitHub Releases on startup, downloads updates with a live progress bar, swaps the executable in-place, and restarts Better Runcher automatically. Downloads are checked against GitHub's SHA-256 checksum (v0.5.0).

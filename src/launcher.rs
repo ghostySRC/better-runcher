@@ -5,6 +5,7 @@ use crate::mods::{
 use crate::steam::SHOGUN2_APP_ID;
 use std::collections::HashSet;
 use std::fs;
+use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -305,6 +306,20 @@ pub fn launch_shogun2(game_dir: Option<&Path>) -> Result<std::process::Child, St
         .env("SteamGameId", SHOGUN2_APP_ID)
         .spawn()
         .map_err(|e| format!("Failed to launch shogun2.exe: {e}"))
+}
+
+/// Whether the game is running, however it was started.
+pub fn shogun2_is_running() -> bool {
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+    Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq shogun2.exe", "/NH", "/FO", "CSV"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .to_ascii_lowercase()
+                .contains("\"shogun2.exe\"")
+        })
 }
 
 pub fn open_in_explorer(path: &Path) {

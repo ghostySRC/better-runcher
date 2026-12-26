@@ -11,6 +11,7 @@ mod ordering;
 mod profiles;
 mod share;
 mod steam;
+mod undo;
 mod updater;
 mod uploader;
 
@@ -95,6 +96,8 @@ struct BetterRuncherApp {
     conflicts: conflicts::ConflictUi,
     bisect: Option<bisect::Bisect>,
     details: details::DetailsUi,
+    history: undo::History,
+    backups: backup::BackupUi,
 
     // Uploader state
     upload_cfg: UploadConfig,
@@ -164,6 +167,8 @@ impl BetterRuncherApp {
             conflicts: Default::default(),
             bisect: bisect::load(),
             details,
+            history: Default::default(),
+            backups: Default::default(),
             upload_cfg,
             selected_preset_idx: 0,
             local_packs,
@@ -517,6 +522,15 @@ impl BetterRuncherApp {
         });
     }
 
+    /// Starting a second copy, or moving packs the game has open, would fail halfway.
+    fn can_launch(&mut self) -> bool {
+        if self.game_running || launcher::shogun2_is_running() {
+            self.status_msg = "Shogun 2 is already running.".to_string();
+            return false;
+        }
+        true
+    }
+
     /// Back up before launching. A failure is reported and stops the launch.
     fn backup_before_launch(&mut self) -> bool {
         if !self.settings.backup_before_launch {
@@ -533,10 +547,13 @@ impl BetterRuncherApp {
     }
 
     fn launch_vanilla(&mut self, ctx: &egui::Context) {
-        if !self.backup_before_launch() {
+        if !self.can_launch() || !self.backup_before_launch() {
             return;
         }
-        let _ = save_state(&self.mods);
+        if let Err(e) = save_state(&self.mods) {
+            self.status_msg = format!("Not launched. {e}");
+            return;
+        }
         match launcher::prepare_vanilla_launch(self.steam_paths.game_dir.as_deref()) {
             Ok(parked) => match launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
                 Ok(child) => {
@@ -594,7 +611,8 @@ impl BetterRuncherApp {
         );
     }
 
-    fn save_all(&mut self) {
+    /// Returns whether everything was saved. The status line says what went wrong.
+    fn save_all(&mut self) -> bool {
         // Sync first: it can move packs, and the saved state should record where they ended up.
         let script =
             launcher::write_user_script(&mut self.mods, self.steam_paths.game_dir.as_deref());
@@ -614,18 +632,23 @@ impl BetterRuncherApp {
                         ". Backed up {backed_up} existing pack(s) to data/_replaced_packs"
                     ));
                 }
+                true
             }
             (Err(e), _) | (_, Err(e)) => {
                 self.status_msg = format!("Error: {e}");
+                false
             }
         }
     }
 
     fn launch_game(&mut self, ctx: &egui::Context) {
-        if !self.backup_before_launch() {
+        if !self.can_launch() || !self.backup_before_launch() {
             return;
         }
-        self.save_all();
+        if !self.save_all() {
+            self.status_msg = format!("Not launched. {}", self.status_msg);
+            return;
+        }
         match launcher::launch_shogun2(self.steam_paths.game_dir.as_deref()) {
             Ok(child) => {
                 self.spawn_game_watcher(child, false, ctx);
@@ -1337,38 +1360,7 @@ impl BetterRuncherApp {
             }
 
             ui.separator();
-            if ui
-                .checkbox(
-                    &mut self.settings.backup_before_launch,
-                    "Back up saved games and preferences before each launch (keeps the last 10)",
-                )
-                .changed()
-            {
-                if let Err(e) = save_settings(&self.settings) {
-                    self.status_msg = format!("Settings save error: {e}");
-                }
-            }
-            ui.horizontal(|ui| {
-                if ui.button("Back up now").clicked() {
-                    self.status_msg =
-                        match backup::backup_now(self.profiles.active.as_deref()) {
-                            Ok(Some(dir)) => format!("Backed up to {}", dir.display()),
-                            Ok(None) => "Nothing to back up yet.".to_string(),
-                            Err(e) => e,
-                        };
-                }
-                if backup::backups_dir().is_dir() && ui.button("Open backups folder").clicked() {
-                    launcher::open_in_explorer(&backup::backups_dir());
-                }
-            });
-            ui.label(
-                egui::RichText::new(
-                    "To restore, close the game and copy the files back into \
-                     %APPDATA%\\The Creative Assembly\\Shogun2.",
-                )
-                .small()
-                .weak(),
-            );
+            self.backup_settings(ui);
         });
     }
 
@@ -1658,6 +1650,7 @@ impl BetterRuncherApp {
 impl eframe::App for BetterRuncherApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_background(ctx);
+        self.track_changes(ctx);
         self.update_conflicts();
         if self.dirty && ctx.input(|i| i.viewport().close_requested()) {
             let _ = save_state(&self.mods);
@@ -1672,12 +1665,12 @@ impl eframe::App for BetterRuncherApp {
                         .color(egui::Color32::WHITE),
                 )
                 .fill(egui::Color32::from_rgb(38, 128, 68));
-                if ui.add(launch_btn).clicked() {
+                if ui.add_enabled(!self.game_running, launch_btn).clicked() {
                     self.launch_game(ctx);
                 }
 
                 let vanilla_btn = egui::Button::new("Launch Vanilla (MP)");
-                if ui.add(vanilla_btn).clicked() {
+                if ui.add_enabled(!self.game_running, vanilla_btn).clicked() {
                     self.launch_vanilla(ctx);
                 }
 
@@ -1724,6 +1717,7 @@ impl eframe::App for BetterRuncherApp {
                     .clicked()
                 {
                     self.active_tab = ActiveTab::Settings;
+                    self.backups.list = None;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1762,6 +1756,7 @@ impl eframe::App for BetterRuncherApp {
                     if ui.button("↻ Refresh").clicked() {
                         self.refresh(ctx);
                     }
+                    self.undo_controls(ui);
 
                     if ui.button("Scripts").clicked() {
                         if let Some(dir) = launcher::user_script_path().parent() {
